@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+artifacts/*
+!artifacts/.gitkeep
+
+.ipynb_checkpoints/
+.pytest_cache/
+.DS_Store

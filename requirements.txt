@@ -1,0 +1,16 @@
+pandas
+numpy
+requests
+scikit-learn
+xgboost
+torch
+fastapi
+uvicorn
+streamlit
+plotly
+sqlalchemy
+joblib
+python-dotenv
+pydantic
+pytest
+httpx
