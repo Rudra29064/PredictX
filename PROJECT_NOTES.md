@@ -19,6 +19,7 @@ A working log of decisions, open questions and progress.
 | 2026-12-24 | Use SQLite for storage | Built into Python; no database server to run |
 | 2026-12-24 | Collect markets from Gamma `/markets/keyset`, not `/markets` | `/markets` is deprecated and rejects large offsets |
 | 2026-12-24 | Save raw API pages unchanged, one folder per run | Fields we do not extract yet are never lost |
+| 2026-12-24 | Record a winner only if a market is closed, its `umaResolutionStatus` is `resolved`, and exactly one price is 1 with the rest 0 | Closed does not mean resolved. 54 of 54 markets checked against the CLOB API's `winner` flag agreed |
 
 ## Progress
 
@@ -37,6 +38,15 @@ A working log of decisions, open questions and progress.
 - `category` was absent from all 300 open markets sampled, so tags are collected too.
 - Closed markets can have outcome prices of 0 and 0, so prices alone do not
   always show which outcome won.
+
+### 2026-12-24: Preprocessing
+
+- Added `app/data/preprocess.py`: raw JSON to `data/processed/markets.parquet`,
+  plus `data_quality_report.json`, with tests.
+- The 500 markets collected so far contain no verified outcomes. The 200 closed
+  ones date from 2020-2021 and have no resolution status, so they get no label.
+- Recent closed markets do have verifiable outcomes, but the collector starts
+  from the oldest and cannot yet filter by date.
 
 ## Next steps
 
