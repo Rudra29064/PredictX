@@ -31,6 +31,8 @@ A working log of decisions, open questions and progress.
 | 2026-12-24 | Prediction time = `end_date` minus 7 days (provisional) | The closing time is not known in advance; the end date is scheduled |
 | 2026-12-25 | Measure the 24-hour change by `available_at`, with a 12-hour limit on price age | By `observed_at`, the two prices would be only 12 hours apart. An older price would not describe 24 hours |
 | 2026-12-25 | Remove `hours_since_last_price` | It was 12 for all 236 markets |
+| 2026-12-25 | Split by prediction time, keeping each event whole; never shuffle | Markets of one event share a result, and random rows would mix later markets into training |
+| 2026-12-25 | Fill missing values with training medians, for `rolling_mean_7` and `rolling_std_7` only | No other feature has gaps in this data. A gap elsewhere stops the build |
 
 ## Progress
 
@@ -181,6 +183,42 @@ Limits found in this data:
 - Rolling windows count prices, not hours. They cover equal times only while prices
   stay 12 hours apart.
 
+### 2026-12-25: Dataset preparation
+
+`app/models/prepare_dataset.py` joins one feature run with the labels of the price run
+it was made from, and writes `data/processed/datasets/<run>/`. No model is trained.
+
+| Partition | Prediction dates (UTC) | Markets | Events | YES | NO |
+|---|---|---|---|---|---|
+| Training | 25-26 May 2025 | 96 | 15 | 13 | 83 |
+| Validation | 27-28 May 2025 | 113 | 12 | 11 | 102 |
+| Test | 29-30 May 2025 | 27 | 6 | 6 | 21 |
+
+**This is a preliminary research split, not a realistic live backtest.** Predictions
+are made 7 days before a market is due to end, so results arrive after the next
+partition has begun. Only 1 of 96 training markets had closed when validation begins,
+and 4 of 113 validation markets when the test begins. A live model could not have
+learned from the rest yet. Later, split by the time each label became available; that needs a
+longer period of data. `summary.json` records these counts under `label_availability`.
+
+**Times.** All prediction times are 12:00 UTC, which is 8:00 AM EDT in Ontario in May
+(UTC-4). Code, files and partition dates use UTC. In winter, 12:00 UTC would be 7:00 AM
+EST (UTC-5).
+
+**Nine predictors:** `last_price`, `price_change_24h`, `rolling_mean_3`,
+`rolling_mean_7`, `rolling_std_3`, `rolling_std_7`, `price_points`,
+`rolling_mean_7_missing` and `rolling_std_7_missing`. `market_id`, `event_id` and
+`prediction_time` are for reference only. `price_history_days` is left out because it
+repeats `price_points`.
+
+**Missing values.** The medians are learned from training rows only, and saved in the
+manifest so that new markets can be treated the same way. Only market 546962, in
+training, has gaps. The two indicators are therefore identical, and 1 for one row.
+
+**Provenance.** `app/provenance.py` does not cover `app/models/`, so the module records
+its own fingerprint as an input, and `code_matches_commit` also requires the module to
+be committed.
+
 ### Known risks
 
 - We only see today's `end_date`. An edited one would shift the prediction time.
@@ -189,6 +227,7 @@ Limits found in this data:
 - `as_of` checks read the same stored series, so they are not independent evidence.
 - Only markets that ended with a verified result are included.
 - 236 usable markets, 30 of them YES, from 33 events are too few for reliable results.
+- The test set has 6 events, each with one YES, so one market can move a score a lot.
 - The `as_of` cross-check at prediction time has not yet run against the live API.
 
 ## Next steps
