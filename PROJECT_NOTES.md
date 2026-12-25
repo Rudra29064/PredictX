@@ -33,6 +33,8 @@ A working log of decisions, open questions and progress.
 | 2026-12-25 | Remove `hours_since_last_price` | It was 12 for all 236 markets |
 | 2026-12-25 | Split by prediction time, keeping each event whole; never shuffle | Markets of one event share a result, and random rows would mix later markets into training |
 | 2026-12-25 | Fill missing values with training medians, for `rolling_mean_7` and `rolling_std_7` only | No other feature has gaps in this data. A gap elsewhere stops the build |
+| 2026-12-25 | Compare every model with the market price itself | A model that cannot beat the price adds nothing to it |
+| 2026-12-25 | Score the test set only with `--final-test` | Each decision made after seeing test results makes them less trustworthy |
 
 ## Progress
 
@@ -218,6 +220,68 @@ training, has gaps. The two indicators are therefore identical, and 1 for one ro
 **Provenance.** `app/provenance.py` does not cover `app/models/`, so the module records
 its own fingerprint as an input, and `code_matches_commit` also requires the module to
 be committed.
+
+### 2026-12-25: Baseline model
+
+`app/models/baseline.py` trains logistic regression and compares it with the market's
+own forecast, probability of YES = `last_price`.
+
+**How logistic regression works**
+
+1. Each feature is scaled with the training mean and standard deviation, so that all
+   use comparable units: `z = (x - mean) / deviation`.
+2. The scaled features are added up with weights: `score = b + w1*z1 + ... + w9*z9`.
+   A positive weight pushes towards YES, and a negative one towards NO.
+3. The sigmoid turns any score into a probability: `p = 1 / (1 + e^(-score))`. A score
+   of 0 gives 0.5, 2 gives about 0.88, and -2 about 0.12.
+4. Training looks for the weights with the lowest log loss, the average of
+   `-log(probability given to what really happened)`. Confident mistakes cost most.
+   A penalty on large weights (`alpha=1.0`) limits overfitting.
+
+The score is the log-odds, `log(p / (1 - p))`: raising z by 1 multiplies the odds of YES
+by `e^w`. Do not read the weights one by one here. `last_price` and the rolling means
+are almost the same (correlation 0.98 or more), so the model divides weight among them
+almost arbitrarily.
+
+**Metrics.** Accuracy is the share of right answers at a threshold of 0.5. Brier score is
+the average of `(p - result)^2`. Log loss is described above. ROC-AUC is the chance that a
+random YES market is ranked above a random NO market. Lower is better for Brier score
+and log loss, and higher for the other two.
+
+**Results** of run `20261225T215024_780040Z`, trained on 96 markets (13 YES):
+
+| | Validation: model | Validation: market | Final test: model | Final test: market |
+|---|---|---|---|---|
+| Accuracy | 0.938 | **0.965** | 0.815 | **0.926** |
+| Brier score | 0.055 | **0.026** | 0.111 | **0.060** |
+| Log loss | 0.190 | **0.090** | 0.890 | **0.199** |
+| ROC-AUC | 0.918 | **0.988** | 0.929 | **0.968** |
+| Accuracy of always NO | 0.903 | 0.903 | 0.778 | 0.778 |
+
+Validation has 113 markets (11 YES), and the test 27 (6 YES). **The model did not beat the
+market price on any metric.** The test ran once, after the code was final, and nothing
+was changed because of it.
+
+**A known weakness.** Training markets have at most 59 `price_points`, but later ones have
+up to 473. A straight-line score keeps growing beyond what the model has seen: for test
+market 508809, this feature alone moves the probability to almost 1, while the price is
+0.144. Validation shows the same problem. A later version could limit or transform this
+feature, chosen on validation. This test set can no longer judge that fairly, because
+the problem was partly found by looking at it. New data is needed.
+
+**Limits of this evidence**
+
+- 13 YES markets are very few for nine weights, and the test has only 6 events. Neither
+  can show which approach is better in general.
+- YES markets are 13.5% of training, 9.7% of validation and 22.2% of the test. Accuracy is
+  therefore weak evidence: always answering NO already scores 0.778 to 0.903.
+- No class weights are used, because they would distort the probabilities.
+- The split is preliminary: see "Dataset preparation". Most training results were not yet
+  known at the validation prediction times.
+
+**Files.** Each run is in `artifacts/baseline/<run>/`. A `.joblib` file can run code when
+loaded, so load only your own, through `load_model()`, which checks the fingerprint and
+the scikit-learn version first.
 
 ### Known risks
 

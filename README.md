@@ -4,7 +4,8 @@ A machine learning prediction application with an API and an interactive
 dashboard.
 
 > **Status:** the data pipeline works. It collects resolved Polymarket markets and
-> their earlier prices. Models, API and dashboard are planned, not yet implemented.
+> their earlier prices. A first model has been trained, and does **not** beat the market
+> price. The API and dashboard are planned, not yet implemented.
 
 ## Architecture
 
@@ -16,7 +17,10 @@ collect_markets -> preprocess -> collect_price_history -> build_features
    |                  |                |                       |
 raw/markets      market_tables    prices + labels           features
                                                                |
-                               planned: models -> API -> dashboard
+                                                               v
+                                             prepare_dataset -> baseline model
+                                                               |
+                                         planned: more models -> API -> dashboard
 ```
 
 1. **Collect markets:** save every API response unchanged.
@@ -26,8 +30,11 @@ raw/markets      market_tables    prices + labels           features
    and confirm each label against the on-chain payout.
 4. **Build features:** calculate the model inputs and stop on any invalid row.
    Labels stay in a separate file.
+5. **Prepare the dataset:** join features with labels, and split by time into training,
+   validation and test without dividing any event.
+6. **Baseline model:** train logistic regression and compare it with the market price.
 
-Planned next: a baseline model compared with XGBoost and PyTorch, a FastAPI service
+Planned next: XGBoost and PyTorch models compared with this baseline, a FastAPI service
 that stores predictions in SQLite, and a Streamlit dashboard.
 
 ## Tech stack
@@ -74,6 +81,12 @@ python -m venv .venv
 # 4. Build the model inputs
 .\.venv\Scripts\python.exe -m app.features.build_features
 
+# 5. Split into training, validation and test
+.\.venv\Scripts\python.exe -m app.models.prepare_dataset
+
+# 6. Train the baseline and score it on validation
+.\.venv\Scripts\python.exe -m app.models.baseline
+
 # Check whether a run's files, inputs and code are unchanged
 .\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
 ```
@@ -82,10 +95,29 @@ Every run writes to a new folder and never overwrites an earlier one. Its
 `manifest.json` records the code version, settings, and fingerprints of its inputs
 and outputs.
 
+## Results so far
+
+Logistic regression against the market's own forecast (probability of YES = last price).
+Lower is better for Brier score and log loss.
+
+| Final test: 27 markets, 6 YES | Logistic regression | Market price |
+|---|---|---|
+| Accuracy | 0.815 | **0.926** |
+| Brier score | 0.111 | **0.060** |
+| Log loss | 0.890 | **0.199** |
+| ROC-AUC | 0.929 | **0.968** |
+
+The market price was better on every metric, on validation too. Always answering NO
+scores 0.778 accuracy here. The test set is too small to draw general conclusions. It was
+scored once; `--final-test` exists so that it is not used by accident.
+
 ## Current limitations
 
 - **The dataset is small.** It covers one week in June 2025: 236 usable markets from
-  33 events, of which 30 resolved YES. No model has been trained.
+  33 events, of which 30 resolved YES. The model learned from only 96 of them.
+- **The split is preliminary, not a live backtest.** Only 1 of 96 training markets had
+  closed when the validation period begins, so a live model could not have learned from
+  the others yet.
 - **Known leaks are removed, but others cannot be ruled out.** For example, the API
   shows only today's version of a market's end date, which sets the prediction time.
 - **Prices are coarse.** For these markets they are 12 hours apart, and the API does
