@@ -9,6 +9,13 @@ Each run writes to new files and never overwrites an earlier run:
 Run from the project root:
 
     .\\.venv\\Scripts\\python.exe -m app.data.collect_markets --max-pages 5
+
+Add --closed for closed markets, and --end-date-min / --end-date-max to limit the
+scheduled end date (UTC, both ends included). A date on its own means midnight at
+the START of that day, so "--end-date-max 2025-06-08" leaves out most of 8 June.
+
+app.data.preprocess only uses complete runs, so finish with --all, or with enough
+--max-pages to reach the end.
 """
 
 import argparse
@@ -23,10 +30,17 @@ from typing import Any
 
 import requests
 
+from app.provenance import (
+    PROJECT_ROOT,
+    create_run_dir,
+    fingerprint,
+    new_run_id,
+    start_provenance,
+)
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://gamma-api.polymarket.com/markets/keyset"
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = PROJECT_ROOT / "data" / "raw" / "markets"
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed" / "markets"
 
@@ -37,8 +51,75 @@ MAX_WAIT_SECONDS = 60.0
 RETRY_STATUSES = {429, 500, 502, 503, 504}  # Temporary problems worth retrying.
 
 
-class GammaAPIError(Exception):
-    """The API could not be reached, or returned something unusable."""
+class APIError(Exception):
+    """An API could not be reached, or returned something unusable."""
+
+
+GammaAPIError = APIError  # The original name, kept so existing code still works.
+
+
+# --- Dates ------------------------------------------------------------------
+
+
+def parse_utc_datetime(text: str) -> datetime:
+    """Read an ISO date or timestamp. Without a timezone, UTC is assumed.
+
+    A date on its own means midnight at the start of that day, as in the API.
+    """
+    return _as_utc(datetime.fromisoformat(text))
+
+
+def _as_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _date_filters(earliest: datetime | None, latest: datetime | None) -> dict[str, str]:
+    """Return the API parameters for an end-date range, both ends inclusive."""
+    if earliest and latest and earliest >= latest:
+        raise ValueError("end_date_min must be earlier than end_date_max")
+    limits = {"end_date_min": earliest, "end_date_max": latest}
+    return {
+        name: moment.isoformat().replace("+00:00", "Z")
+        for name, moment in limits.items()
+        if moment is not None
+    }
+
+
+def _in_range(market: Any, earliest: datetime | None, latest: datetime | None) -> bool:
+    """True if a market's end date is readable and inside the range."""
+    try:
+        end_date = parse_utc_datetime(market["endDate"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (earliest is None or end_date >= earliest) and (latest is None or end_date <= latest)
+
+
+def check_filters(
+    markets: list[Any], closed: bool, earliest: datetime | None, latest: datetime | None
+) -> None:
+    """Raise if any market does not match the filters we asked for.
+
+    The API ignores parameters it does not recognise, so without this check a
+    renamed filter would silently return the wrong markets.
+    """
+    wrong_state = sum(
+        isinstance(market, dict) and market.get("closed") is (not closed) for market in markets
+    )
+    if wrong_state:
+        raise APIError(
+            f"{wrong_state} of {len(markets)} markets do not have closed={closed}; "
+            "the API may have ignored the filter"
+        )
+    if earliest is None and latest is None:
+        return
+    outside = sum(not _in_range(market, earliest, latest) for market in markets)
+    if outside:
+        raise APIError(
+            f"{outside} of {len(markets)} markets are outside the requested end-date "
+            "range; the API may have ignored the filter"
+        )
 
 
 # --- Fetching ---------------------------------------------------------------
@@ -54,7 +135,9 @@ def _retry_wait(attempt: int, response: requests.Response | None) -> float:
     return min(wait, MAX_WAIT_SECONDS)
 
 
-def fetch_page(session: requests.Session, params: dict[str, Any]) -> tuple[bytes, Any]:
+def fetch_page(
+    session: requests.Session, params: dict[str, Any], url: str = BASE_URL
+) -> tuple[bytes, Any]:
     """Return one page as (original bytes, decoded JSON).
 
     Network failures, temporary HTTP errors and broken JSON are retried.
@@ -64,7 +147,7 @@ def fetch_page(session: requests.Session, params: dict[str, Any]) -> tuple[bytes
     for attempt in range(1, MAX_ATTEMPTS + 1):
         response = None
         try:
-            response = session.get(BASE_URL, params=params, timeout=TIMEOUT)
+            response = session.get(url, params=params, timeout=TIMEOUT)
             if response.ok:
                 return response.content, json.loads(response.content)
             problem = f"HTTP {response.status_code}: {response.text[:200]}"
@@ -100,7 +183,10 @@ def validate_page(payload: Any) -> tuple[list[Any], str | None]:
 
 
 def iter_pages(
-    session: requests.Session, limit: int = MAX_PAGE_SIZE, closed: bool = False
+    session: requests.Session,
+    limit: int = MAX_PAGE_SIZE,
+    closed: bool = False,
+    filters: dict[str, str] | None = None,
 ) -> Iterator[tuple[bytes, Any]]:
     """Yield pages in order, following next_cursor until the API omits it.
 
@@ -111,6 +197,7 @@ def iter_pages(
         "limit": limit,
         "closed": str(closed).lower(),
         "include_tag": "true",
+        **(filters or {}),
     }
     seen_cursors: set[str] = set()
     while True:
@@ -234,22 +321,28 @@ def collect_markets(
     closed: bool = False,
     raw_dir: Path = RAW_DIR,
     processed_dir: Path = PROCESSED_DIR,
+    end_date_min: datetime | None = None,
+    end_date_max: datetime | None = None,
 ) -> dict[str, Any]:
     """Collect markets, save raw and extracted data, and return the manifest.
 
-    max_pages=None collects every page. If a run fails part-way, the pages
-    received so far and a manifest containing the error are kept, no extracted
-    file is written, and the error is raised.
+    max_pages=None collects every page. end_date_min and end_date_max limit the
+    scheduled end date, which can differ from when a market really closed.
+
+    If a run fails part-way, the pages received so far and a manifest containing
+    the error are kept, no extracted file is written, and the error is raised.
     """
     if not 1 <= limit <= MAX_PAGE_SIZE:
         raise ValueError(f"limit must be between 1 and {MAX_PAGE_SIZE}")
     if max_pages is not None and max_pages < 1:
         raise ValueError("max_pages must be at least 1, or None for all pages")
+    end_date_min = _as_utc(end_date_min) if end_date_min else None
+    end_date_max = _as_utc(end_date_max) if end_date_max else None
+    filters = _date_filters(end_date_min, end_date_max)
 
     started = datetime.now(timezone.utc)
-    run_id = started.strftime("%Y%m%dT%H%M%S_%fZ")
-    run_dir = raw_dir / run_id
-    run_dir.mkdir(parents=True)  # Fails rather than reuse an existing run.
+    run_id = new_run_id(started)
+    run_dir = create_run_dir(raw_dir, run_id)
 
     records: dict[str, dict[str, Any]] = {}  # Keyed by ID, so no duplicates.
     manifest: dict[str, Any] = {
@@ -258,6 +351,8 @@ def collect_markets(
         "url": BASE_URL,
         "limit": limit,
         "closed": closed,
+        "end_date_min": filters.get("end_date_min"),
+        "end_date_max": filters.get("end_date_max"),
         "max_pages": max_pages,
         "pages": 0,
         "markets_received": 0,
@@ -267,14 +362,20 @@ def collect_markets(
         "error": None,
     }
 
+    settings = ["url", "limit", "closed", "end_date_min", "end_date_max", "max_pages"]
+    manifest["provenance"] = start_provenance(
+        {name: manifest[name] for name in settings}, random_seed=None
+    )  # It has no inputs: the API's answers cannot be requested again later.
+
     try:
         with requests.Session() as session:
-            for content, payload in iter_pages(session, limit, closed):
+            for content, payload in iter_pages(session, limit, closed, filters):
                 page = manifest["pages"] + 1
                 (run_dir / f"page_{page:04d}.json").write_bytes(content)
                 manifest["pages"] = page
 
                 markets, cursor = validate_page(payload)
+                check_filters(markets, closed, end_date_min, end_date_max)
                 manifest["markets_received"] += len(markets)
                 for position, market in enumerate(markets):
                     try:
@@ -293,8 +394,12 @@ def collect_markets(
 
         manifest["markets_extracted"] = len(records)
         save_json(list(records.values()), processed_dir / f"{run_id}.json")
-    except (GammaAPIError, OSError) as error:
-        manifest["error"] = str(error)
+        manifest["provenance"]["outputs"] = {
+            path.name: fingerprint(path) for path in sorted(run_dir.glob("page_*.json"))
+        }
+    except BaseException as error:  # Record everything, even Ctrl+C, then re-raise.
+        manifest["complete"] = False
+        manifest["error"] = f"{type(error).__name__}: {error}"
         raise
     finally:
         manifest["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -307,6 +412,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Collect Polymarket market metadata.")
     parser.add_argument("--limit", type=int, default=MAX_PAGE_SIZE, help="markets per page")
     parser.add_argument("--closed", action="store_true", help="collect closed markets")
+    parser.add_argument(
+        "--end-date-min", type=parse_utc_datetime, help="earliest end date, such as 2025-06-01"
+    )
+    parser.add_argument(
+        "--end-date-max", type=parse_utc_datetime, help="latest end date, such as 2025-06-08"
+    )
     pages = parser.add_mutually_exclusive_group()
     pages.add_argument("--max-pages", type=int, default=1, help="stop after this many pages")
     pages.add_argument("--all", action="store_true", help="collect every page")
@@ -318,6 +429,8 @@ def main() -> int:
             limit=args.limit,
             max_pages=None if args.all else args.max_pages,
             closed=args.closed,
+            end_date_min=args.end_date_min,
+            end_date_max=args.end_date_max,
         )
     except (GammaAPIError, OSError, ValueError) as error:
         logger.error("Collection failed: %s", error)
@@ -329,7 +442,10 @@ def main() -> int:
         f"{len(manifest['rejected'])} rejected."
     )
     if not manifest["complete"]:
-        print("More markets are available. Use --max-pages or --all to collect them.")
+        print(
+            "This run is incomplete, so app.data.preprocess will leave it out. "
+            "Use --all, or a higher --max-pages, to collect the remaining markets."
+        )
     return 0
 
 

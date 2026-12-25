@@ -7,6 +7,8 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from app import provenance
+from app.data import collect_markets as cm
 from app.data import preprocess as pp
 
 
@@ -45,13 +47,36 @@ def classify(market: dict[str, Any]) -> pd.Series:
     return pp.add_status(convert(market)).iloc[0]
 
 
-def write_run(raw_dir: Path, run_id: str, markets: list[Any]) -> None:
+def write_run(raw_dir: Path, run_id: str, *pages: list[Any], **changes: Any) -> Path:
+    """Save a run like the collector does. Changes are applied to its manifest."""
     run_dir = raw_dir / "markets" / run_id
     run_dir.mkdir(parents=True)
-    (run_dir / "page_0001.json").write_text(json.dumps({"markets": markets}), encoding="utf-8")
-    (run_dir / "manifest.json").write_text(
-        json.dumps({"started_at": "2026-02-01T00:00:00+00:00"}), encoding="utf-8"
-    )
+    for number, markets in enumerate(pages, start=1):
+        cursor = {"next_cursor": f"after-{number}"} if number < len(pages) else {}
+        write_page(run_dir, number, {"markets": markets} | cursor)
+    manifest = {
+        "started_at": "2026-02-01T00:00:00+00:00",
+        "closed": any(market.get("closed") for page in pages for market in page),
+        "pages": len(pages),
+        "markets_received": sum(len(page) for page in pages),
+        "complete": True,
+        "error": None,
+    }
+    (run_dir / "manifest.json").write_text(json.dumps(manifest | changes))
+    return run_dir
+
+
+def write_page(run_dir: Path, number: int, content: Any) -> None:
+    (run_dir / f"page_{number:04d}.json").write_text(json.dumps(content))
+
+
+def exclusion_reason(raw_dir: Path) -> str:
+    """Check that the only run is left out entirely, and return why."""
+    markets, (decision,) = pp.read_raw_markets(raw_dir)
+    assert markets == []
+    assert decision["included"] is False
+    assert decision["records"] == 0
+    return decision["reason"]
 
 
 # --- Types, missing and invalid values ---
@@ -191,24 +216,242 @@ def test_resolved_status_alone_does_not_create_a_winner(changes, check):
     assert pd.isna(row["yes_won"])
 
 
+# --- Which runs are used ---
+
+
+def test_successful_run_is_used(tmp_path):
+    write_run(tmp_path, "good", [make_market()], [make_market(id="2")])
+    markets, (decision,) = pp.read_raw_markets(tmp_path)
+    assert [market["id"] for market, _ in markets] == ["1", "2"]
+    assert decision["included"] is True
+    assert decision["records"] == 2
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"error": "APIError: HTTP 500", "complete": False}, "run failed: APIError: HTTP 500"),
+        ({"error": "late failure", "complete": True}, "run failed"),
+        ({"complete": False}, "incomplete"),
+        ({"complete": None}, "invalid ['complete']"),
+        ({"complete": "true"}, "invalid ['complete']"),
+        ({"pages": 2}, "manifest lists 2 pages; missing: ['page_0002.json']"),
+        ({"pages": 0}, "manifest lists 0 pages; missing: [], unexpected: ['page_0001.json']"),
+        ({"pages": True}, "invalid ['pages']"),
+        ({"closed": None}, "invalid ['closed']"),
+        ({"markets_received": "1"}, "invalid ['markets_received']"),
+        ({"end_date_min": "someday"}, "invalid date range"),
+    ],
+)
+def test_failed_or_partial_run_is_left_out(tmp_path, changes, reason):
+    run_dir = write_run(tmp_path, "bad", [make_market()], **changes)
+    files_before = {path: path.read_bytes() for path in run_dir.iterdir()}
+    markets, (decision,) = pp.read_raw_markets(tmp_path)
+    assert markets == []
+    assert decision["included"] is False
+    assert reason in decision["reason"]
+    assert {path: path.read_bytes() for path in run_dir.iterdir()} == files_before
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (None, "no manifest"),
+        ("{broken", "unreadable manifest"),
+        ("[]", "malformed manifest"),
+        ("{}", "malformed manifest"),
+        ('{"complete": true, "pages": 1}', "malformed manifest"),  # "error" is missing.
+    ],
+)
+def test_run_without_a_usable_manifest_is_left_out(tmp_path, content, reason):
+    run_dir = write_run(tmp_path, "bad", [make_market()])
+    (run_dir / "manifest.json").unlink()
+    if content is not None:
+        (run_dir / "manifest.json").write_text(content)
+    markets, (decision,) = pp.read_raw_markets(tmp_path)
+    assert markets == []
+    assert reason in decision["reason"]
+
+
+@pytest.mark.parametrize("page", ["{broken", "[]", '{"unexpected": true}'])
+def test_one_bad_page_leaves_out_the_whole_run(tmp_path, page):
+    run_dir = write_run(tmp_path, "bad", [make_market()], [make_market(id="2")])
+    (run_dir / "page_0002.json").write_text(page)
+    markets, (decision,) = pp.read_raw_markets(tmp_path)
+    assert markets == []
+    assert "page_0002.json" in decision["reason"]
+
+
+def test_page_rejected_by_the_collector_never_reaches_the_dataset(tmp_path, monkeypatch):
+    """Run the real collector: it saves the page, then finds it breaks the filter."""
+    wrong = resolved_market(endDate="2020-01-01T00:00:00Z")
+    content = json.dumps({"markets": [wrong]}).encode()
+    monkeypatch.setattr(cm, "fetch_page", lambda *args: (content, json.loads(content)))
+    with pytest.raises(cm.APIError):
+        cm.collect_markets(
+            closed=True,
+            raw_dir=tmp_path / "raw" / "markets",
+            processed_dir=tmp_path / "other",
+            end_date_min=cm.parse_utc_datetime("2025-06-01"),
+        )
+    write_run(tmp_path / "raw", "good", [make_market(id="2")])
+
+    report = pp.preprocess(tmp_path / "raw", tmp_path / "out")
+
+    table = pd.read_parquet(tmp_path / "out" / report["run_id"] / "markets.parquet")
+    assert table["market_id"].tolist() == ["2"]
+    assert report["runs_included"] == 1
+    assert report["runs_excluded"] == 1
+    assert len(list((tmp_path / "raw" / "markets").glob("*/page_0001.json"))) == 2
+
+
+# --- Damaged runs ---
+
+
+def test_gap_in_page_numbers_is_damage_even_if_the_count_is_right(tmp_path):
+    run_dir = write_run(tmp_path, "bad", [make_market()], [make_market(id="2")])
+    (run_dir / "page_0002.json").rename(run_dir / "page_0003.json")
+    reason = exclusion_reason(tmp_path)
+    assert "missing: ['page_0002.json'], unexpected: ['page_0003.json']" in reason
+
+
+def test_extra_page_is_damage(tmp_path):
+    run_dir = write_run(tmp_path, "bad", [make_market()])
+    write_page(run_dir, 2, {"markets": []})
+    assert "unexpected: ['page_0002.json']" in exclusion_reason(tmp_path)
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_number_of_markets_must_match_the_manifest(tmp_path, count):
+    markets = [make_market(), make_market(id="2")]
+    write_run(tmp_path, "bad", markets, markets_received=count)
+    assert f"lists {count} markets but the pages hold 2" in exclusion_reason(tmp_path)
+
+
+def test_last_page_must_not_point_to_another(tmp_path):
+    run_dir = write_run(tmp_path, "bad", [make_market()], [make_market(id="2")])
+    write_page(run_dir, 2, {"markets": [make_market(id="2")], "next_cursor": "more"})
+    assert "the last page, page_0002.json, points to another" in exclusion_reason(tmp_path)
+
+
+def test_earlier_page_must_point_to_the_next(tmp_path):
+    run_dir = write_run(tmp_path, "bad", [make_market()], [make_market(id="2")])
+    write_page(run_dir, 1, {"markets": [make_market()]})
+    assert "page_0001.json says it is the last page" in exclusion_reason(tmp_path)
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_run_must_not_contain_markets_of_the_other_state(tmp_path, closed):
+    markets = [make_market(closed=closed), make_market(id="2", closed=not closed)]
+    write_run(tmp_path, "bad", markets, closed=closed)
+    assert f"1 of 2 markets do not have closed={closed}" in exclusion_reason(tmp_path)
+
+
+def test_run_must_not_contain_markets_outside_its_date_range(tmp_path):
+    market = make_market(endDate="2020-01-01T00:00:00Z")
+    write_run(tmp_path, "bad", [market], end_date_min="2025-06-01T00:00:00Z")
+    assert "outside the requested end-date range" in exclusion_reason(tmp_path)
+
+
+def test_damaged_run_is_explained_in_the_report(tmp_path):
+    write_run(tmp_path / "raw", "bad", [make_market()], markets_received=5)
+    write_run(tmp_path / "raw", "good", [make_market(id="2")])
+    run_id = pp.preprocess(tmp_path / "raw", tmp_path / "out")["run_id"]
+    report = json.loads((tmp_path / "out" / run_id / "data_quality_report.json").read_text())
+    bad, good = report["run_decisions"]
+    assert bad["reason"].startswith("damaged run: manifest lists 5 markets")
+    assert good["included"] is True
+
+
+# --- Events ---
+
+
+@pytest.mark.parametrize("value", [10, 10.0, "10", " 10 ", "010"])
+def test_equal_ids_have_one_form(value):
+    assert pp.canonical_id(value) == "10"
+
+
+@pytest.mark.parametrize("value", [None, True, "", "  ", 1.5, float("nan"), -1, [10], {}])
+def test_unusable_ids_are_refused(value):
+    assert pp.canonical_id(value) is None
+
+
+def test_very_long_ids_keep_every_digit():
+    assert pp.canonical_id("123456789012345678901") == "123456789012345678901"
+
+
+def test_numeric_and_text_ids_cannot_make_separate_groups():
+    ids = [[10], ["10"], [10.0], [9, "10"], ["9"]]
+    events = [[{"id": item} for item in items] for items in ids]
+    table = convert(*(make_market(id=str(n), events=e) for n, e in enumerate(events)))
+    assert pp.add_event_id(table)["event_id"].tolist() == ["9"] * 5
+    assert table["event_ids"].tolist() == [["10"], ["10"], ["10"], ["9", "10"], ["9"]]
+    assert table["invalid_fields"].tolist() == [[]] * 5
+
+
+def test_grouping_is_safe_even_without_earlier_conversion():
+    assert group([10], ["10"], [9, "10"]) == ["9", "9", "9"]
+
+
+def test_one_unusable_id_does_not_lose_the_other_links():
+    row = convert(make_market(events=[{"id": 10}, {"id": None}, {"id": "11"}])).iloc[0]
+    assert row["event_ids"] == ["10", "11"]
+    assert row["invalid_fields"] == ["event_ids"]
+
+
+def test_numeric_series_ids_are_normalized_too():
+    row = convert(make_market(events=[{"id": 5, "series": [{"id": 7}, {"id": "7"}]}])).iloc[0]
+    assert row["series_ids"] == ["7"]
+
+
+def group(*event_ids: Any) -> list[str]:
+    table = pd.DataFrame(
+        {"market_id": [str(n) for n in range(len(event_ids))], "event_ids": event_ids}
+    )
+    return pp.add_event_id(table)["event_id"].tolist()
+
+
+def test_markets_of_one_event_share_an_id():
+    assert group(["10"], ["10"], ["9"]) == ["10", "10", "9"]
+
+
+def test_linked_events_become_one_group_in_any_order():
+    assert group(["10", "9"], ["10"], ["9"], ["11"]) == ["9", "9", "9", "11"]
+    assert group(["3"], ["1"], ["2", "3"], ["1", "2"]) == ["1", "1", "1", "1"]
+
+
+def test_market_without_an_event_gets_its_own_group():
+    assert group(None, [], ["5"]) == ["market-0", "market-1", "5"]
+
+
+def test_series_ids_are_kept():
+    events = [{"id": "5", "series": [{"id": "7"}]}, {"id": "6"}]
+    row = convert(make_market(events=events)).iloc[0]
+    assert row["event_ids"] == ["5", "6"]
+    assert row["series_ids"] == ["7"]
+
+
 # --- Whole pipeline ---
 
 
 def test_pipeline_saves_parquet_and_report(tmp_path):
     raw, out = tmp_path / "raw", tmp_path / "processed"
-    write_run(raw, "run1", [make_market(), make_market(id="2", volume="bad"), {"no": "id"}])
-    write_run(raw, "run2", [resolved_market(updatedAt="2026-01-05T00:00:00Z")])
-    (raw / "markets.json").write_text(json.dumps([make_market(id="3")]), encoding="utf-8")
-    (raw / "markets" / "run2" / "page_0002.json").write_text("{broken", encoding="utf-8")
+    in_event = {"events": [{"id": "50"}]}
+    first = [make_market(**in_event), make_market(id="2", volume="bad", **in_event), {"no": "id"}]
+    write_run(raw, "run1", first, [make_market(id="3")])
+    write_run(raw, "run2", [resolved_market(updatedAt="2026-01-05T00:00:00Z", **in_event)])
+    write_run(raw, "run3", [make_market(id="4")], complete=False)
+    (raw / "markets.json").write_text(json.dumps([make_market(id="5")]))  # Has no manifest.
 
     report = pp.preprocess(raw, out)
 
+    out = out / report["run_id"]
     table = pd.read_parquet(out / "markets.parquet").set_index("market_id")
     assert sorted(table.index) == ["1", "2", "3"]
     assert table.loc["1", "market_status"] == "resolved"
     assert table.loc["1", "yes_won"] == True  # noqa: E712 (may be a NumPy bool)
     assert list(table.loc["1", "outcome_prices"]) == [1.0, 0.0]
-    assert pd.isna(table.loc["3", "collected_at"])
+    assert table["event_id"].to_dict() == {"1": "50", "2": "50", "3": "market-3"}
 
     assert report["records_read"] == 5
     assert report["records_rejected"] == 1
@@ -217,7 +460,10 @@ def test_pipeline_saves_parquet_and_report(tmp_path):
     assert report["market_status"] == {"active": 2, "resolved": 1}
     assert report["yes_no_labels"] == {"True": 1}
     assert report["invalid_values"] == {"volume": 1}
-    assert report["files_skipped"][0]["file"] == "markets/run2/page_0002.json"
+    assert report["events"] == 2
+    assert {item["run"]: item["included"] for item in report["run_decisions"]} == {
+        "markets/run1": True, "markets/run2": True, "markets/run3": False, "markets.json": False,
+    }
 
     saved = json.loads((out / "data_quality_report.json").read_text(encoding="utf-8"))
     assert saved == report
@@ -226,3 +472,19 @@ def test_pipeline_saves_parquet_and_report(tmp_path):
 def test_no_raw_data_is_a_clear_error(tmp_path):
     with pytest.raises(pp.PreprocessingError, match="no usable market records"):
         pp.preprocess(tmp_path / "raw", tmp_path / "processed")
+    assert not (tmp_path / "processed").exists()
+
+
+def test_manifest_records_every_raw_run_and_the_outputs(tmp_path):
+    raw = tmp_path / "raw"
+    good = write_run(raw, "good", [make_market()])
+    bad = write_run(raw, "bad", [make_market()], complete=False)
+    run_id = pp.preprocess(raw, tmp_path / "out")["run_id"]
+    run_dir, manifest = provenance.open_run(tmp_path / "out")
+    assert (run_dir.name, manifest["run_id"]) == (run_id, run_id)
+    recorded = manifest["provenance"]
+    assert recorded["inputs"] == {
+        str(path.resolve()): provenance.fingerprint(path) for path in (bad, good)
+    }
+    assert recorded["outputs"].keys() == {"markets.parquet", "data_quality_report.json"}
+    assert recorded["random_seed"] is None

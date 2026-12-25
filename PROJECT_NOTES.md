@@ -20,6 +20,15 @@ A working log of decisions, open questions and progress.
 | 2026-12-24 | Collect markets from Gamma `/markets/keyset`, not `/markets` | `/markets` is deprecated and rejects large offsets |
 | 2026-12-24 | Save raw API pages unchanged, one folder per run | Fields we do not extract yet are never lost |
 | 2026-12-24 | Record a winner only if a market is closed, its `umaResolutionStatus` is `resolved`, and exactly one price is 1 with the rest 0 | Closed does not mean resolved. 54 of 54 markets checked against the CLOB API's `winner` flag agreed |
+| 2026-12-24 | Get prices from Data API `/v2/prices-history` | The CLOB route returns 410 Gone |
+| 2026-12-24 | Treat every price as up to 12 hours wide at the cutoff | We request 3-hour spacing and the API labels it so, but the June 2025 data is 12 hours apart |
+| 2026-12-24 | Drop the final payout, but keep other prices of 0 or 1 | The API adds the payout to the end of the series, even to ranges ending before the close |
+| 2026-12-24 | Allow only listed features (`app/features/build_features.py`) | `markets.parquet` describes markets after they ended |
+| 2026-12-24 | Use only complete, error-free collection runs | A failed run can hold the wrong markets; a partial one is a one-sided sample |
+| 2026-12-24 | Group markets by `event_id` | Markets of one event share a result, so they must stay in one split |
+| 2026-12-24 | Every stage writes a new run folder, with its manifest last | An earlier result is never overwritten, and an interrupted run is never used |
+| 2026-12-24 | Stop on an invalid feature row instead of dropping it | Dropping rows hides faults and quietly changes which markets are used |
+| 2026-12-24 | Prediction time = `end_date` minus 7 days (provisional) | The closing time is not known in advance; the end date is scheduled |
 
 ## Progress
 
@@ -48,8 +57,109 @@ A working log of decisions, open questions and progress.
 - Recent closed markets do have verifiable outcomes, but the collector starts
   from the oldest and cannot yet filter by date.
 
+### 2026-12-24: Historical prices
+
+- Added an end-date range to `app/data/collect_markets.py`.
+- Added `app/data/collect_price_history.py`, with tests. It confirms each label
+  against the on-chain payout and removes prices not known at prediction time.
+- Markets ending 1-8 June 2025: 236 of 272 eligible markets have usable prices.
+  They come from only 33 events, and 30 of them resolved YES.
+
+### 2026-12-24: Fixes after review
+
+**Features and labels are separate.** Raw data stays in `data/raw/`. Results go to
+`labels.parquet`. Model inputs go to `features.parquet`, which may only hold the
+columns listed in `FEATURE_COLUMNS`. Text, tags, categories and dates are not
+allowed: all 236 usable markets were modified after prediction time, and the API
+does not say what changed. No edit was proven, but none can be ruled out.
+
+**Failed and partial runs are left out.** `app/data/preprocess.py` reads each
+`manifest.json` and lists its decisions in `data_quality_report.json`. A run that
+stopped at `--max-pages` counts as partial. The files stay in `data/raw/`.
+
+**Events.** `event_id` is the same for all markets linked through any event.
+`event_ids` and `series_ids` keep the original links. Recurring series are not
+merged into one group.
+
+**What price timestamps mean.** The API documents only that a price was seen
+somewhere in its window. Our evidence suggests the moment of the timestamp itself:
+
+- In 272 histories, no first price came before trading opened, and no last price
+  came after the market closed.
+- In 31 of 35 windows with a clear move, real trades were closer to the price at
+  the start of the window than at the end.
+
+This is not proof, so the 12-hour assumption stays.
+
+**Rebuilds keep the original settings.** `--rebuild` uses the horizon, sample size
+and seed in the original manifest, and stops if one is missing. The new manifest
+lists anything that differs under `settings_changed`.
+
+**Damaged runs are left out too.** Page numbers, market counts, page links, and the
+closed and date filters must all agree with the run's manifest.
+
+**One form for every ID.** Gamma sends event IDs as text and the Data API sends them
+as numbers. `canonical_id()` makes them equal before markets are grouped.
+
+**Labels carry their evidence.** `labels.parquet` names the winning token, the payout
+that proves it and the raw file it came from. For a market that resolved NO, the
+evidence is that the YES token paid 0.
+
+**Cross-checks have a status:** `passed`, `failed`, `inconclusive` or `not_run`.
+`complete: true` alone does not mean that any were made.
+
+### 2026-12-24: Validation, provenance and run folders
+
+**Final data pipeline.** Each step reads the latest finished run of the step before,
+or the one you name.
+
+| Step | Module | Writes, in `data/` |
+|---|---|---|
+| 1. Collect markets | `app.data.collect_markets` | `raw/markets/<run>/`, `processed/markets/<run>.json` |
+| 2. Clean and label | `app.data.preprocess` | `processed/market_tables/<run>/` |
+| 3. Collect or rebuild prices | `app.data.collect_price_history` | `raw/price_history/<run>/` (new downloads only), `processed/price_history/<run>/` |
+| 4. Build features | `app.features.build_features` | `processed/features/<run>/` |
+
+**Old files.** `data/processed/markets.parquet` and `data_quality_report.json` come
+from before run folders. They are kept, but nothing reads or updates them now.
+Feature folders without a `manifest.json` are named after their price run.
+
+**Validation.** Prices must be present, unique and from 0 to 1. Every usable market
+must have exactly one feature row with possible values. Input prices are checked
+too, because pandas silently skips a missing last price and uses an older one.
+
+**Provenance** (`app/provenance.py`). Each manifest records:
+
+- the pipeline version, Git commit, and whether the pipeline code matched that commit;
+- a fingerprint of the code itself, which holds even when it was not committed;
+- the settings, random seed and package versions;
+- fingerprints of the inputs and outputs.
+
+If Git cannot give a commit, `commit` is null, `commit_status` is `unavailable` and
+the reason is recorded. Raise `PIPELINE_VERSION` by hand when a change can alter the
+data.
+
+**What this does not promise.** A fingerprint shows that a file changed; it cannot
+restore it. An old dataset can be rebuilt only while its inputs and code exist. Runs
+without a `provenance` entry cannot be confirmed as rebuildable at all. `data/` is
+not in Git, so it needs its own backup. To check a run:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
+```
+
+### Known risks
+
+- We only see today's `end_date`. An edited one would shift the prediction time.
+- A last bucket equal to the payout cannot be told from the payout. It is dropped
+  and counted as `ambiguous`. None has been seen so far.
+- `as_of` checks read the same stored series, so they are not independent evidence.
+- Only markets that ended with a verified result are included.
+- 236 usable markets, 30 of them YES, from 33 events are too few for reliable results.
+- The `as_of` cross-check at prediction time has not yet run against the live API.
+
 ## Next steps
 
-1. Answer the open questions about the prediction target and dataset.
-2. Make the first git commit.
+1. Confirm the 7-day horizon, and choose the period to collect. One week is too small.
+2. Answer the open questions above.
 3. Pin dependency versions in `requirements.txt` once the Python version is settled.

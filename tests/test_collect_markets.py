@@ -1,6 +1,7 @@
 """Tests for the market collector. They use fake responses, never the network."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -264,3 +265,121 @@ def test_page_with_wrong_structure_is_still_saved(api, tmp_path):
 def test_invalid_options_are_refused(tmp_path, options):
     with pytest.raises(ValueError):
         collect(tmp_path, **options)
+
+
+# --- Date range ---
+
+JUNE_1 = datetime(2025, 6, 1, tzinfo=timezone.utc)
+JUNE_8 = datetime(2025, 6, 8, tzinfo=timezone.utc)
+
+
+def test_date_range_is_sent_on_every_page_and_recorded(api, tmp_path):
+    start = MARKET | {"endDate": "2025-06-01T00:00:00Z"}
+    end = MARKET | {"id": "2", "endDate": "2025-06-08T00:00:00Z"}
+    api.replies = [
+        make_response({"markets": [start], "next_cursor": "abc"}),
+        make_response({"markets": [end]}),
+    ]
+    manifest = collect(tmp_path, max_pages=None, end_date_min=JUNE_1, end_date_max=JUNE_8)
+
+    assert manifest["markets_extracted"] == 2  # Both ends are included.
+    for call in api.calls:
+        assert call["params"]["end_date_min"] == "2025-06-01T00:00:00Z"
+        assert call["params"]["end_date_max"] == "2025-06-08T00:00:00Z"
+    assert read_only_manifest(tmp_path)["end_date_min"] == "2025-06-01T00:00:00Z"
+
+
+def test_no_date_filter_is_sent_by_default(api, tmp_path):
+    api.replies = [make_response({"markets": [MARKET]})]
+    manifest = collect(tmp_path)
+    assert not any(name.startswith("end_date") for name in api.calls[0]["params"])
+    assert manifest["end_date_min"] is None
+
+
+def test_one_sided_range_is_allowed(api, tmp_path):
+    api.replies = [make_response({"markets": []})]
+    collect(tmp_path, end_date_min=JUNE_1)
+    assert "end_date_min" in api.calls[0]["params"]
+    assert "end_date_max" not in api.calls[0]["params"]
+
+
+@pytest.mark.parametrize(("low", "high"), [(JUNE_8, JUNE_1), (JUNE_1, JUNE_1)])
+def test_reversed_or_empty_range_is_refused_before_any_request(api, tmp_path, low, high):
+    with pytest.raises(ValueError, match="earlier"):
+        collect(tmp_path, end_date_min=low, end_date_max=high)
+    assert api.calls == []
+    assert not (tmp_path / "raw").exists()
+
+
+@pytest.mark.parametrize("end_date", ["2024-01-01T00:00:00Z", "2025-06-08T00:00:01Z", None])
+def test_markets_outside_the_range_stop_the_run(api, tmp_path, end_date):
+    api.replies = [make_response({"markets": [MARKET | {"endDate": end_date}]})]
+    with pytest.raises(cm.APIError, match="outside the requested end-date range"):
+        collect(tmp_path, end_date_min=JUNE_1, end_date_max=JUNE_8)
+    assert len(list((tmp_path / "raw").glob("*/page_*.json"))) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("2025-06-01", JUNE_1),
+        ("2025-06-01T00:00:00Z", JUNE_1),
+        ("2025-06-01T05:30:00+05:30", JUNE_1),
+    ],
+)
+def test_dates_are_read_as_utc(text, expected):
+    assert cm.parse_utc_datetime(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "hello", "2025-13-01", "01/06/2025"])
+def test_invalid_dates_are_refused(text):
+    with pytest.raises(ValueError):
+        cm.parse_utc_datetime(text)
+
+
+def test_date_range_is_checked_on_every_page(api, tmp_path):
+    good = MARKET | {"endDate": "2025-06-02T00:00:00Z"}
+    bad = MARKET | {"id": "2", "endDate": "2024-01-01T00:00:00Z"}
+    api.replies = [
+        make_response({"markets": [good], "next_cursor": "a"}),
+        make_response({"markets": [good], "next_cursor": "b"}),
+        make_response({"markets": [bad]}),
+    ]
+    with pytest.raises(cm.APIError, match="outside the requested end-date range"):
+        collect(tmp_path, max_pages=None, end_date_min=JUNE_1, end_date_max=JUNE_8)
+    manifest = read_only_manifest(tmp_path)
+    assert manifest["pages"] == 3
+    assert manifest["complete"] is False
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_silently_ignored_closed_filter_stops_the_run(api, tmp_path, closed):
+    wrong = MARKET | {"id": "2", "closed": not closed}
+    api.replies = [make_response({"markets": [MARKET | {"closed": closed}, wrong]})]
+    with pytest.raises(cm.APIError, match="1 of 2 markets do not have closed="):
+        collect(tmp_path, closed=closed)
+    manifest = read_only_manifest(tmp_path)
+    assert manifest["complete"] is False
+    assert "closed=" in manifest["error"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("surprise"), KeyboardInterrupt("stopped")])
+def test_unexpected_errors_are_recorded_and_raised(api, tmp_path, monkeypatch, error):
+    def fail(market: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(cm, "extract_market", fail)
+    api.replies = [make_response({"markets": [MARKET]})]
+    with pytest.raises(type(error)):
+        collect(tmp_path)
+    manifest = read_only_manifest(tmp_path)
+    assert manifest["error"] == f"{type(error).__name__}: {error}"
+    assert manifest["complete"] is False
+
+
+def test_error_after_the_last_page_is_not_reported_as_complete(api, tmp_path):
+    (tmp_path / "processed").write_text("a file where the folder should be")
+    api.replies = [make_response({"markets": [MARKET]})]
+    with pytest.raises(OSError):
+        collect(tmp_path)
+    assert read_only_manifest(tmp_path)["complete"] is False
