@@ -12,7 +12,11 @@ enter the output only if it is listed in KEY_COLUMNS or FEATURE_COLUMNS, so a ne
 column elsewhere in the project cannot slip in. Labels are never read here; join
 them on market_id when training. The manifest names the price run to join with.
 
-One bad row stops the build. Dropping it instead would hide a fault in an earlier
+A price counts only from its available_at, the latest moment at which it could have
+been seen. Prices available after prediction time are never used.
+
+A feature that cannot be calculated is left as NaN, never filled in: see
+MISSING_REASONS. One bad row stops the build. Dropping it instead would hide a fault in an earlier
 step, and quietly change which markets the model sees.
 
 Run from the project root, after app.data.collect_price_history:
@@ -41,22 +45,47 @@ from app.provenance import (
 
 FEATURES_DIR = PRICES_DIR.parent / "features"
 
-INPUT_COLUMNS = ["market_id", "event_id", "observed_at", "price", "prediction_time"]
+INPUT_COLUMNS = [
+    "market_id", "event_id", "observed_at", "available_at", "price", "prediction_time",
+]
 
 # For joining, grouping and splitting. These are not model inputs.
 KEY_COLUMNS = ["market_id", "event_id", "prediction_time"]
 
-# The model inputs, each with the reason it was known at prediction time.
+CHANGE_HOURS = 24
+ROLLING_SIZES = (3, 7)
+
+# Prices are normally 12 hours apart, so the newest one at any moment is less than 12
+# hours old. An older one means that a price is missing.
+MAX_PRICE_AGE = pd.Timedelta(seconds=ASSUMED_BUCKET_SECONDS)
+
+# The model inputs. "Eligible" means that available_at is not after prediction time.
 FEATURE_COLUMNS = {
-    "last_price": "last YES price whose assumed window ended by prediction time",
-    "hours_since_last_price": "prediction time minus the time of that price",
-    "price_points": "number of prices before prediction time",
-    "price_history_days": "prediction time minus the time of the first price",
+    "last_price": "latest eligible YES price, which must be under 12 hours old",
+    "price_change_24h": "last_price minus the price available 24 hours before prediction time",
+    "rolling_mean_3": "mean of the latest 3 eligible prices",
+    "rolling_mean_7": "mean of the latest 7 eligible prices",
+    "rolling_std_3": "sample standard deviation (ddof=1) of the latest 3 eligible prices",
+    "rolling_std_7": "sample standard deviation (ddof=1) of the latest 7 eligible prices",
+    "price_points": "number of eligible prices",
+    "price_history_days": "days from the first to the last eligible price, by observed_at",
+}
+
+# The only features that may be NaN, and why. Any other missing value is an error.
+MISSING_REASONS = {
+    "price_change_24h": (
+        "no price became available in the 12 hours up to 24 hours before prediction time"
+    ),
+    "rolling_mean_3": "fewer than 3 eligible prices",
+    "rolling_mean_7": "fewer than 7 eligible prices",
+    "rolling_std_3": "fewer than 3 eligible prices",
+    "rolling_std_7": "fewer than 7 eligible prices",
 }
 
 _AFTER = "recorded when collected, usually after the market ended"
 _RESULT = "is the result, or reveals it"
 _EDITABLE = "can be edited at any time, and the API gives no history of changes"
+_CONSTANT = "was 12 for every market, so it tells a model nothing"
 
 # Never allowed, even if someone adds one to FEATURE_COLUMNS by mistake. A name that
 # is missing here is still refused, because it is not in the lists above.
@@ -94,6 +123,7 @@ PROHIBITED_COLUMNS = {
     "tags": _EDITABLE,
     "start_date": _EDITABLE,
     "end_date": _EDITABLE,
+    "hours_since_last_price": _CONSTANT,
 }
 
 
@@ -118,9 +148,12 @@ def check_feature_table(table: pd.DataFrame) -> None:
         raise LeakageError(f"expected columns are missing: {missing}")
 
 
-def _check_rows(table: pd.DataFrame, key: list[str], limits: dict[str, tuple]) -> None:
+def _check_rows(
+    table: pd.DataFrame, key: list[str], limits: dict[str, tuple], may_be_missing: set[str]
+) -> None:
     """Raise unless rows are complete and unique, with finite numbers within limits."""
-    empty = table.columns[table.isna().any()].tolist()
+    required = table.drop(columns=list(may_be_missing))
+    empty = required.columns[required.isna().any()].tolist()
     if empty:
         raise InvalidFeatureError(f"missing values in: {empty}")
     repeated = int(table.duplicated(key).sum())
@@ -130,7 +163,7 @@ def _check_rows(table: pd.DataFrame, key: list[str], limits: dict[str, tuple]) -
         values = table[name]
         if not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
             raise InvalidFeatureError(f"{name} must hold numbers, not {values.dtype}")
-        bad = ~(np.isfinite(values) & values.between(lowest, highest))
+        bad = values.notna() & ~(np.isfinite(values) & values.between(lowest, highest))
         if bad.any():
             row = table.loc[bad].iloc[0]
             raise InvalidFeatureError(
@@ -145,7 +178,13 @@ def validate_prices(prices: pd.DataFrame) -> None:
     Checking only the finished table is not enough. pandas skips a missing last price
     and uses an older one, and drops rows without a market_id, both silently.
     """
-    _check_rows(prices, ["market_id", "observed_at"], {"price": (0, 1)})
+    _check_rows(prices, ["market_id", "observed_at"], {"price": (0, 1)}, may_be_missing=set())
+
+    # available_at decides what may be used, so it must not claim to be too early.
+    earliest = prices["observed_at"] + pd.Timedelta(seconds=ASSUMED_BUCKET_SECONDS)
+    early = int((prices["available_at"] < earliest).sum())
+    if early:
+        raise LeakageError(f"{early} prices have an available_at before their window ends")
 
 
 def validate_features(table: pd.DataFrame) -> None:
@@ -153,48 +192,89 @@ def validate_features(table: pd.DataFrame) -> None:
     check_feature_table(table)
     limits = {
         "last_price": (0, 1),
-        "hours_since_last_price": (0, float("inf")),
+        "price_change_24h": (-1, 1),
+        **{f"rolling_mean_{size}": (0, 1) for size in ROLLING_SIZES},
+        **{f"rolling_std_{size}": (0, 1) for size in ROLLING_SIZES},
         "price_points": (1, float("inf")),
         "price_history_days": (0, float("inf")),
     }
-    _check_rows(table, ["market_id"], limits)
+    _check_rows(table, ["market_id"], limits, may_be_missing=set(MISSING_REASONS))
     if not pd.api.types.is_integer_dtype(table["price_points"]):
         raise InvalidFeatureError(
             f"price_points must hold whole numbers, not {table['price_points'].dtype}"
         )
+    for size in ROLLING_SIZES:  # NaN must mean "too few prices", and nothing else.
+        for name in (f"rolling_mean_{size}", f"rolling_std_{size}"):
+            if (table[name].isna() != (table["price_points"] < size)).any():
+                raise InvalidFeatureError(
+                    f"{name} must be missing exactly when a market has fewer than {size} prices"
+                )
+
+
+def is_eligible(prices: pd.DataFrame) -> pd.Series:
+    """True for each price that had become available by its prediction time."""
+    return prices["available_at"] <= prices["prediction_time"]
+
+
+def _price_at(prices: pd.DataFrame, moment: pd.Timestamp) -> float:
+    """Return the newest price available at a moment, or NaN if it is missing or old.
+
+    Expects one market's prices, from old to new.
+    """
+    available = prices[prices["available_at"] <= moment]
+    if available.empty or moment - available["available_at"].iloc[-1] >= MAX_PRICE_AGE:
+        return float("nan")
+    return float(available["price"].iloc[-1])
+
+
+def _market_features(prices: pd.DataFrame) -> dict[str, float]:
+    """Calculate the features of one market from its eligible prices, old to new."""
+    prediction_time = prices["prediction_time"].iloc[0]
+    values = prices["price"].to_numpy()
+    observed = prices["observed_at"]
+
+    current = _price_at(prices, prediction_time)
+    if pd.isna(current):
+        latest = prices.iloc[-1]
+        age_hours = (prediction_time - latest["available_at"]) / pd.Timedelta(hours=1)
+        limit_hours = MAX_PRICE_AGE / pd.Timedelta(hours=1)
+        raise InvalidFeatureError(
+            f"market {latest['market_id']} has no recent price: its latest became available "
+            f"{age_hours:g} hours before prediction time, and the limit is under {limit_hours:g}"
+        )
+    earlier = _price_at(prices, prediction_time - pd.Timedelta(hours=CHANGE_HOURS))
+    features = {
+        "last_price": current,
+        "price_change_24h": current - earlier,
+        "price_points": len(values),
+        "price_history_days": (observed.iloc[-1] - observed.iloc[0]) / pd.Timedelta(days=1),
+    }
+    for size in ROLLING_SIZES:
+        latest = values[-size:]
+        enough = len(latest) == size
+        features[f"rolling_mean_{size}"] = latest.mean() if enough else float("nan")
+        features[f"rolling_std_{size}"] = latest.std(ddof=1) if enough else float("nan")
+    return features
 
 
 def build_features(prices: pd.DataFrame) -> pd.DataFrame:
-    """Return one row of features per market."""
-    prices = prices[INPUT_COLUMNS].sort_values(["market_id", "observed_at"])
+    """Return one row of features per market that has an eligible price."""
+    prices = prices[INPUT_COLUMNS]
     validate_prices(prices)
-
-    # The collector already ensures this. Check again, as mistakes here are costly.
-    window_end = prices["observed_at"] + pd.Timedelta(seconds=ASSUMED_BUCKET_SECONDS)
-    late = int((window_end > prices["prediction_time"]).sum())
-    if late:
-        raise LeakageError(f"{late} prices may be from after their prediction time")
-
-    markets = prices.groupby("market_id")
-    if (markets[["event_id", "prediction_time"]].nunique() > 1).any(axis=None):
+    if (prices.groupby("market_id")[["event_id", "prediction_time"]].nunique() > 1).any(axis=None):
         raise ValueError("a market has more than one event_id or prediction_time")
 
-    table = markets.agg(
-        event_id=("event_id", "first"),
-        prediction_time=("prediction_time", "first"),
-        first_time=("observed_at", "first"),
-        last_time=("observed_at", "last"),
-        last_price=("price", "last"),
-        price_points=("price", "size"),
-    ).reset_index()
-    since_last = table["prediction_time"] - table["last_time"]
-    since_first = table["prediction_time"] - table["first_time"]
-    table["hours_since_last_price"] = since_last.dt.total_seconds() / 3600
-    table["price_history_days"] = since_first.dt.total_seconds() / 86_400
-
-    table = table.drop(columns=["first_time", "last_time"])
+    eligible = prices[is_eligible(prices)].sort_values(["market_id", "available_at", "observed_at"])
+    rows = [
+        {**market[KEY_COLUMNS].iloc[0], **_market_features(market)}
+        for _, market in eligible.groupby("market_id")
+    ]
+    columns = KEY_COLUMNS + list(FEATURE_COLUMNS)
+    types = {name: "float64" for name in FEATURE_COLUMNS} | {"price_points": "int64"}
+    # Setting the types matters when there are no rows to take them from.
+    table = pd.DataFrame(rows, columns=columns).astype(prices[KEY_COLUMNS].dtypes.to_dict() | types)
     validate_features(table)
-    return table[KEY_COLUMNS + list(FEATURE_COLUMNS)]
+    return table
 
 
 def build_from_run(
@@ -212,14 +292,19 @@ def build_from_run(
             "price_history_run": prices_run.name,
             "horizon_days": prices_manifest.get("horizon_days"),
             "assumed_bucket_seconds": ASSUMED_BUCKET_SECONDS,
-            "feature_columns": list(FEATURE_COLUMNS),
+            "feature_columns": FEATURE_COLUMNS,
+            "max_price_age_seconds": MAX_PRICE_AGE.total_seconds(),
         },
         random_seed=None,
     )
     provenance["inputs"] = fingerprint_inputs([prices_file, prices_run / "manifest.json"])
 
     # Naming the columns means that others are never even loaded.
-    table = build_features(pd.read_parquet(prices_file, columns=INPUT_COLUMNS))
+    prices = pd.read_parquet(prices_file, columns=INPUT_COLUMNS)
+    late = int((~is_eligible(prices)).sum())
+    if late:  # build_features() would leave them out, but the collector should have.
+        raise LeakageError(f"{late} saved prices were not available by their prediction time")
+    table = build_features(prices)
     expected = prices_manifest.get("market_status", {}).get("ok", 0)
     if len(table) != expected:
         raise InvalidFeatureError(
@@ -237,6 +322,10 @@ def build_from_run(
         "price_history_run": prices_run.name,  # Join with the labels of this run.
         "rows_saved": len(table),
         "events": int(table["event_id"].nunique()),
+        "missing_values": {
+            name: {"count": int(table[name].isna().sum()), "reason": reason}
+            for name, reason in MISSING_REASONS.items()
+        },
         "provenance": provenance,
         "complete": True,
         "error": None,
@@ -256,6 +345,9 @@ def main() -> int:
         return 1
     table = pd.read_parquet(output)
     print(f"Saved {len(table)} markets from {table['event_id'].nunique()} events to {output}")
+    missing = table[list(MISSING_REASONS)].isna().sum()
+    for name, count in missing[missing > 0].items():
+        print(f"Missing {name}: {count} ({MISSING_REASONS[name]})")
     return 0
 
 

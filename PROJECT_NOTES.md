@@ -29,6 +29,8 @@ A working log of decisions, open questions and progress.
 | 2026-12-24 | Every stage writes a new run folder, with its manifest last | An earlier result is never overwritten, and an interrupted run is never used |
 | 2026-12-24 | Stop on an invalid feature row instead of dropping it | Dropping rows hides faults and quietly changes which markets are used |
 | 2026-12-24 | Prediction time = `end_date` minus 7 days (provisional) | The closing time is not known in advance; the end date is scheduled |
+| 2026-12-25 | Measure the 24-hour change by `available_at`, with a 12-hour limit on price age | By `observed_at`, the two prices would be only 12 hours apart. An older price would not describe 24 hours |
+| 2026-12-25 | Remove `hours_since_last_price` | It was 12 for all 236 markets |
 
 ## Progress
 
@@ -147,6 +149,37 @@ not in Git, so it needs its own backup. To check a run:
 ```powershell
 .\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
 ```
+
+### 2026-12-25: Feature engineering
+
+P is prediction time. A price is eligible if `available_at <= P`. The eligible prices
+of a market, from old to new, are x1 to xn.
+
+| Feature | Formula | NaN when |
+|---|---|---|
+| `last_price` | xn, which must have become available less than 12 hours before P | never: a market without one stops the build |
+| `price_change_24h` | `last_price`, minus price available at P - 24h | the earlier price is missing, or became available 12 hours or more before P - 24h |
+| `rolling_mean_3`, `rolling_mean_7` | sum of the latest k prices / k | n < k |
+| `rolling_std_3`, `rolling_std_7` | sqrt(sum((x - mean)^2) / (k - 1)) over the latest k prices | n < k |
+| `price_points` | n | never |
+| `price_history_days` | last minus first `observed_at`, in days | never |
+
+- `price_history_days` used to run up to prediction time, so it is now 0.5 lower.
+- NaN is never filled in here. Any filling must be learned from training data only.
+- Each feature manifest counts the missing values and gives the reason. In this data,
+  one market (3 prices) has no `rolling_mean_7` or `rolling_std_7`.
+- There is no 1-hour change: the newest price before that moment is 11 hours older.
+
+Limits found in this data:
+
+- `price_history_days` is exactly `(price_points - 1) / 2` for all 236 markets, so the
+  two carry the same information.
+- `last_price`, `rolling_mean_3` and `rolling_mean_7` are almost the same (correlation
+  0.99).
+- The price did not change over 24 hours in 103 markets, nor over the latest 7 prices
+  in 59. We cannot tell a steady price from a lack of trading.
+- Rolling windows count prices, not hours. They cover equal times only while prices
+  stay 12 hours apart.
 
 ### Known risks
 

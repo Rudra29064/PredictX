@@ -24,13 +24,37 @@ def make_prices(**extra: Any) -> pd.DataFrame:
             "market_id": ["1", "1", "2"],
             "event_id": ["50", "50", "50"],
             "observed_at": [
-                PREDICTION - WINDOW, PREDICTION - timedelta(days=3), PREDICTION - timedelta(days=1)
+                PREDICTION - WINDOW,
+                PREDICTION - timedelta(days=3),
+                PREDICTION - timedelta(hours=18),
             ],
             "price": [0.6, 0.2, 0.9],
             "prediction_time": [PREDICTION] * 3,
         }
     )
+    table["available_at"] = table["observed_at"] + WINDOW
     return table.assign(**extra)
+
+
+def make_series(*prices: float, hours: list[float] | None = None) -> pd.DataFrame:
+    """One market's prices, old to new.
+
+    hours says how long before prediction time each became available. By default they
+    are 12 hours apart and the last one becomes available exactly on time.
+    """
+    hours = hours or [12 * number for number in reversed(range(len(prices)))]
+    available = pd.Series([PREDICTION - timedelta(hours=value) for value in hours])
+    return pd.DataFrame(
+        {
+            "market_id": "1", "event_id": "50", "observed_at": available - WINDOW,
+            "available_at": available, "price": prices, "prediction_time": PREDICTION,
+        }
+    )
+
+
+def features_of(prices: pd.DataFrame) -> pd.Series:
+    (_, row), = bf.build_features(prices).iterrows()
+    return row
 
 
 def write_run(prices_dir: Path, run_id: str, prices: pd.DataFrame, **changes: Any) -> None:
@@ -46,9 +70,8 @@ def write_run(prices_dir: Path, run_id: str, prices: pd.DataFrame, **changes: An
 def test_features_are_calculated_from_earlier_prices():
     table = bf.build_features(make_prices()).set_index("market_id")
     assert table.loc["1", "last_price"] == 0.6  # The latest, not the last row.
-    assert table.loc["1", "hours_since_last_price"] == 12
     assert table.loc["1", "price_points"] == 2
-    assert table.loc["1", "price_history_days"] == 3
+    assert table.loc["1", "price_history_days"] == 2.5  # First to last price.
     assert table.loc["2", "event_id"] == "50"
 
 
@@ -94,6 +117,11 @@ def test_fields_named_in_the_review_are_prohibited():
     } <= bf.PROHIBITED_COLUMNS.keys()
 
 
+def test_constant_feature_was_removed_and_cannot_return():
+    assert "hours_since_last_price" in bf.PROHIBITED_COLUMNS
+    assert "hours_since_last_price" not in bf.build_features(make_prices()).columns
+
+
 def test_every_result_and_evidence_column_is_prohibited():
     assert set(ph.RESULT_COLUMNS) <= bf.PROHIBITED_COLUMNS.keys()
 
@@ -110,10 +138,20 @@ def test_every_market_column_is_a_key_or_prohibited_or_harmless():
     assert not identifiers & bf.FEATURE_COLUMNS.keys()
 
 
-def test_price_that_may_be_too_late_stops_the_build():
+def test_saved_price_that_may_be_too_late_stops_the_build(tmp_path):
+    """The collector removes these, so finding one means that something is broken."""
     prices = make_prices()
-    prices.loc[0, "observed_at"] += timedelta(seconds=1)
-    with pytest.raises(bf.LeakageError, match="1 prices may be from after"):
+    prices.loc[0, ["observed_at", "available_at"]] += timedelta(seconds=1)
+    write_run(tmp_path / "prices", "run1", prices)
+    with pytest.raises(bf.LeakageError, match="1 saved prices were not available"):
+        bf.build_from_run("run1", tmp_path / "prices", tmp_path / "features")
+    assert not (tmp_path / "features").exists()
+
+
+def test_available_at_that_is_too_early_is_refused():
+    prices = make_prices()
+    prices.loc[0, "available_at"] -= timedelta(seconds=1)
+    with pytest.raises(bf.LeakageError, match="1 prices have an available_at before"):
         bf.build_features(prices)
 
 
@@ -170,7 +208,7 @@ def test_valid_table_is_accepted_including_the_limits():
     bf.validate_features(make_table())
     bf.validate_features(
         make_table(
-            last_price=[0.0, 1.0], hours_since_last_price=[0.0, 0.0],
+            last_price=[0.0, 1.0], price_change_24h=[-1.0, 1.0],
             price_points=[1, 1], price_history_days=[0.0, 0.0],
         )
     )
@@ -184,8 +222,11 @@ def test_valid_table_is_accepted_including_the_limits():
         ("last_price", 7.0),
         ("last_price", INFINITY),
         ("last_price", -INFINITY),
-        ("hours_since_last_price", -0.5),
-        ("hours_since_last_price", INFINITY),
+        ("price_change_24h", -1.01),
+        ("price_change_24h", 1.01),
+        ("price_change_24h", INFINITY),
+        *[(f"rolling_{kind}_{size}", bad) for kind in ("mean", "std") for size in (3, 7)
+          for bad in (-0.01, 1.01, INFINITY)],
         ("price_points", 0),
         ("price_points", -3),
         ("price_history_days", -0.5),
@@ -210,8 +251,10 @@ def test_features_must_be_numbers(name, values):
         bf.validate_features(make_table(**{name: values}))
 
 
-@pytest.mark.parametrize("name", bf.KEY_COLUMNS + list(bf.FEATURE_COLUMNS))
-def test_missing_value_in_any_column_is_refused(name):
+@pytest.mark.parametrize(
+    "name", [*bf.KEY_COLUMNS, "last_price", "price_points", "price_history_days"]
+)
+def test_missing_value_in_a_required_column_is_refused(name):
     table = make_table()
     table[name] = table[name].where(table["market_id"] == "1")
     with pytest.raises(bf.InvalidFeatureError, match=f"missing values in.*{name}"):
@@ -261,3 +304,171 @@ def test_nothing_is_saved_if_a_row_is_invalid_or_missing(tmp_path, prices, chang
     with pytest.raises(bf.InvalidFeatureError, match=message):
         bf.build_from_run("run1", tmp_path / "prices", tmp_path / "features")
     assert not (tmp_path / "features").exists()
+
+
+# --- Calculations ---
+
+
+def test_feature_list_is_exactly_the_agreed_one():
+    assert list(bf.FEATURE_COLUMNS) == [
+        "last_price", "price_change_24h", "rolling_mean_3", "rolling_mean_7", "rolling_std_3",
+        "rolling_std_7", "price_points", "price_history_days",
+    ]
+
+
+def test_every_feature_of_a_known_series():
+    # The two oldest prices are outside every window except the counts.
+    row = features_of(make_series(0.9, 0.9, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7))
+    assert row["last_price"] == 0.7
+    assert row["price_change_24h"] == pytest.approx(0.7 - 0.5)  # Two steps of 12 hours.
+    assert row["rolling_mean_3"] == pytest.approx(0.6)
+    assert row["rolling_mean_7"] == pytest.approx(0.4)
+    assert row["price_points"] == 9
+    assert row["price_history_days"] == 4  # Eight steps of 12 hours.
+
+
+def test_standard_deviation_is_the_sample_one():
+    row = features_of(make_series(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7))
+    # By hand: squared distances from the mean add up to 0.02 and 0.28. Divide by n - 1.
+    assert row["rolling_std_3"] == pytest.approx((0.02 / 2) ** 0.5)
+    assert row["rolling_std_7"] == pytest.approx((0.28 / 6) ** 0.5)
+
+
+def test_rows_in_any_order_give_the_same_features():
+    prices = make_series(0.1, 0.9, 0.3, 0.4, 0.8, 0.6, 0.7, 0.2)
+    shuffled = prices.sample(frac=1, random_state=1)
+    pd.testing.assert_frame_equal(bf.build_features(prices), bf.build_features(shuffled))
+
+
+def test_markets_do_not_mix():
+    one = make_series(0.1, 0.2, 0.3)
+    other = make_series(0.9, 0.8, 0.7).assign(market_id="2")
+    together = bf.build_features(pd.concat([one, other]))
+    apart = pd.concat([bf.build_features(one), bf.build_features(other)], ignore_index=True)
+    pd.testing.assert_frame_equal(together, apart)
+
+
+# --- Freshness of the latest price ---
+
+
+@pytest.mark.parametrize("hours", [12, 12.01, 30, 240])
+def test_latest_price_12_hours_old_or_older_is_refused(hours):
+    prices = make_series(0.2, 0.5, hours=[hours + 12, hours])
+    message = f"market 1 has no recent price.*{hours:g} hours before prediction time"
+    with pytest.raises(bf.InvalidFeatureError, match=message):
+        bf.build_features(prices)
+
+
+@pytest.mark.parametrize("hours", [11.999, 6, 0])  # 0 is exactly at prediction time.
+def test_latest_price_under_12_hours_old_is_accepted(hours):
+    assert features_of(make_series(0.2, 0.5, hours=[24, hours]))["last_price"] == 0.5
+
+
+def test_late_price_does_not_make_a_stale_market_look_recent():
+    with pytest.raises(bf.InvalidFeatureError, match="market 1 has no recent price"):
+        bf.build_features(make_series(0.2, 0.5, hours=[12, -1]))
+
+
+def test_one_stale_market_stops_the_build_and_saves_nothing(tmp_path):
+    stale = make_series(0.4, hours=[30]).assign(market_id="2")
+    prices = pd.concat([make_series(0.1, 0.2, 0.3), stale], ignore_index=True)
+    write_run(tmp_path / "prices", "run1", prices)
+    with pytest.raises(bf.InvalidFeatureError, match="market 2 has no recent price"):
+        bf.build_from_run("run1", tmp_path / "prices", tmp_path / "features")
+    assert not (tmp_path / "features").exists()
+
+
+# --- Missing history ---
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 6, 7])
+def test_too_few_prices_give_missing_values_not_partial_ones(count):
+    row = features_of(make_series(*[0.1 * number for number in range(1, count + 1)]))
+    for size in (3, 7):
+        assert pd.isna(row[f"rolling_mean_{size}"]) == (count < size)
+        assert pd.isna(row[f"rolling_std_{size}"]) == (count < size)
+    assert pd.isna(row["price_change_24h"]) == (count < 3)
+    assert row["price_points"] == count
+
+
+@pytest.mark.parametrize(
+    ("hours", "expected"),
+    [
+        ([24, 0], 0.3),  # Exactly 24 hours before.
+        ([24.5, 0], 0.3),  # Slightly older: still the newest price at that moment.
+        ([35.9, 0], 0.3),
+        ([36, 0], None),  # A price is missing between these two.
+        ([240, 0], None),
+        ([23.9, 0], None),  # Not yet available 24 hours before.
+        ([24, 11.9], 0.3),
+    ],
+)
+def test_24_hour_change_needs_a_recent_price_at_the_lookback(hours, expected):
+    change = features_of(make_series(0.2, 0.5, hours=hours))["price_change_24h"]
+    if expected is None:
+        assert pd.isna(change)
+    else:
+        assert change == pytest.approx(expected)
+
+
+def test_24_hour_change_uses_the_newest_price_at_the_lookback():
+    row = features_of(make_series(0.1, 0.2, 0.9, 0.5, hours=[30, 25, 23, 0]))
+    assert row["price_change_24h"] == pytest.approx(0.5 - 0.2)
+
+
+@pytest.mark.parametrize("name", ["rolling_mean_3", "rolling_std_3", "rolling_mean_7"])
+def test_unexplained_missing_value_is_refused(name):
+    table = bf.build_features(make_series(*[0.5] * 7)).assign(**{name: float("nan")})
+    with pytest.raises(bf.InvalidFeatureError, match=f"{name} must be missing exactly when"):
+        bf.validate_features(table)
+
+
+def test_value_from_too_few_prices_is_refused():
+    table = bf.build_features(make_series(0.5, 0.5)).assign(rolling_mean_3=0.5)
+    with pytest.raises(bf.InvalidFeatureError, match="rolling_mean_3 must be missing exactly"):
+        bf.validate_features(table)
+
+
+def test_manifest_counts_missing_values_with_their_reasons(tmp_path):
+    write_run(tmp_path / "prices", "run1", make_series(0.1, 0.2, 0.3))
+    bf.build_from_run("run1", tmp_path / "prices", tmp_path / "features")
+    _, manifest = provenance.open_run(tmp_path / "features")
+    counts = {name: item["count"] for name, item in manifest["missing_values"].items()}
+    assert counts == {
+        "price_change_24h": 0, "rolling_mean_3": 0, "rolling_mean_7": 1, "rolling_std_3": 0,
+        "rolling_std_7": 1,
+    }
+    assert manifest["missing_values"]["rolling_std_7"]["reason"] == "fewer than 7 eligible prices"
+
+
+# --- Prices from the future ---
+
+
+@pytest.mark.parametrize(
+    "hours",
+    [
+        [-12.01, -24],  # Observed after prediction time.
+        [-0.01, -11.9],  # Observed before it, but perhaps not available until after.
+    ],
+)
+def test_unavailable_prices_change_nothing(hours):
+    known = make_series(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
+    late = make_series(1.0, 0.0, hours=hours)
+    pd.testing.assert_frame_equal(
+        bf.build_features(pd.concat([known, late])), bf.build_features(known)
+    )
+
+
+def test_price_available_exactly_at_prediction_time_is_used():
+    assert features_of(make_series(0.1, 0.8))["last_price"] == 0.8
+
+
+def test_available_at_decides_even_if_the_window_was_longer():
+    prices = make_series(0.1, 0.8, hours=[6, 0])
+    prices.loc[1, "available_at"] += timedelta(hours=1)
+    row = features_of(prices)
+    assert (row["last_price"], row["price_points"]) == (0.1, 1)
+
+
+def test_market_with_only_unavailable_prices_gets_no_row():
+    assert bf.build_features(make_series(0.5, hours=[-1])).empty

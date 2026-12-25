@@ -25,7 +25,7 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 # Raise this by hand whenever a code change can alter the processed data.
-PIPELINE_VERSION = "1.0.0"
+PIPELINE_VERSION = "1.1.0"
 
 CODE_PATHS = ["app/provenance.py", "app/data", "app/features"]
 PACKAGES = ["numpy", "pandas", "pyarrow"]  # These can affect the saved files.
