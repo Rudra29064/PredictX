@@ -4,8 +4,8 @@ A machine learning prediction application with an API and an interactive
 dashboard.
 
 > **Status:** the data pipeline works. It collects resolved Polymarket markets and
-> their earlier prices. A first model has been trained, and does **not** beat the market
-> price. The API and dashboard are planned, not yet implemented.
+> their earlier prices. Logistic regression and XGBoost models have been trained, and do
+> **not** beat the market price. The API and dashboard are planned, not yet implemented.
 
 ## Architecture
 
@@ -18,9 +18,9 @@ collect_markets -> preprocess -> collect_price_history -> build_features
 raw/markets      market_tables    prices + labels           features
                                                                |
                                                                v
-                                             prepare_dataset -> baseline model
+                                             prepare_dataset -> baseline -> XGBoost
                                                                |
-                                         planned: more models -> API -> dashboard
+                                         planned: PyTorch -> API -> dashboard
 ```
 
 1. **Collect markets:** save every API response unchanged.
@@ -33,9 +33,9 @@ raw/markets      market_tables    prices + labels           features
 5. **Prepare the dataset:** join features with labels, and split by time into training,
    validation and test without dividing any event.
 6. **Baseline model:** train logistic regression and compare it with the market price.
+7. **XGBoost:** train four settings, select one on validation, and test it only once.
 
-Planned next: XGBoost and PyTorch models compared with this baseline, a FastAPI service
-that stores predictions in SQLite, and a Streamlit dashboard.
+Planned next: a PyTorch model compared with these, a FastAPI service that stores predictions in SQLite, and a Streamlit dashboard.
 
 ## Tech stack
 
@@ -87,6 +87,9 @@ python -m venv .venv
 # 6. Train the baseline and score it on validation
 .\.venv\Scripts\python.exe -m app.models.baseline
 
+# 7. Train four XGBoost models and select one on validation
+.\.venv\Scripts\python.exe -m app.models.xgboost_model
+
 # Check whether a run's files, inputs and code are unchanged
 .\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
 ```
@@ -97,8 +100,19 @@ and outputs.
 
 ## Results so far
 
-Logistic regression against the market's own forecast (probability of YES = last price).
+The models are compared with the market's own forecast (probability of YES = last price).
 Lower is better for Brier score and log loss.
+
+| Validation: 113 markets, 11 YES | XGBoost | Logistic regression | Market price |
+|---|---|---|---|
+| Accuracy | 0.903 | 0.938 | **0.965** |
+| Brier score | 0.044 | 0.055 | **0.026** |
+| Log loss | 0.164 | 0.190 | **0.090** |
+| ROC-AUC | 0.964 | 0.918 | **0.988** |
+
+XGBoost was selected from four settings on these same rows, so its scores are slightly too
+good. It answers NO for every market, which alone gives 0.903 accuracy. Its final test has
+not been run.
 
 | Final test: 27 markets, 6 YES | Logistic regression | Market price |
 |---|---|---|
@@ -107,7 +121,7 @@ Lower is better for Brier score and log loss.
 | Log loss | 0.890 | **0.199** |
 | ROC-AUC | 0.929 | **0.968** |
 
-The market price was better on every metric, on validation too. Always answering NO
+The market price was better on every metric. Always answering NO
 scores 0.778 accuracy here. The test set is too small to draw general conclusions. It was
 scored once; `--final-test` exists so that it is not used by accident.
 
@@ -144,5 +158,6 @@ data/           Raw and processed data (not committed)
 docs/           Documentation
 notebooks/      Experiments
 scripts/        Command-line scripts
+final_tests/    Record of each used final test (created by the first one; commit it)
 tests/          Automated tests
 ```

@@ -35,6 +35,8 @@ A working log of decisions, open questions and progress.
 | 2026-12-25 | Fill missing values with training medians, for `rolling_mean_7` and `rolling_std_7` only | No other feature has gaps in this data. A gap elsewhere stops the build |
 | 2026-12-25 | Compare every model with the market price itself | A model that cannot beat the price adds nothing to it |
 | 2026-12-25 | Score the test set only with `--final-test` | Each decision made after seeing test results makes them less trustworthy |
+| 2026-12-26 | XGBoost: use `min_child_weight=1`, not 5 | With 5, the 96 training rows hardly allow one split. Decided from training counts, before any training |
+| 2026-12-26 | XGBoost: one final test per set of test markets, recorded in `final_tests/` | A rule that can be avoided with a new run ID or folder does not protect the test set |
 
 ## Progress
 
@@ -282,6 +284,61 @@ the problem was partly found by looking at it. New data is needed.
 **Files.** Each run is in `artifacts/baseline/<run>/`. A `.joblib` file can run code when
 loaded, so load only your own, through `load_model()`, which checks the fingerprint and
 the scikit-learn version first.
+
+### 2026-12-26: XGBoost, selection on validation
+
+`app/models/xgboost_model.py` trains four XGBoost models on the training rows, and
+selects one on validation. **The final test has not been run.**
+
+**How it works.** Every market starts at the training share of YES, 13.5%. Small decision
+trees are then added one by one, and each corrects a part of the remaining error.
+`max_depth` is how many questions in a row a tree may ask, and `learning_rate=0.05` keeps
+each correction small. A split needs `min_child_weight` on each side, counted as the sum
+of `p * (1 - p)` and not in rows. At 13.5%, a row counts for 0.117, so an 80% sample adds
+up to about 9, while a limit of 5 needs 10 for a single split.
+
+**Selection rule:** lowest validation Brier score, then log loss, then lower depth, then
+fewer trees. The selected model is not trained again on training plus validation.
+
+**Results** of run `20261226T171911_146397Z`, seed 42, on validation (113 markets, 11 YES):
+
+| Depth | Trees | Training Brier | Validation Brier | Validation log loss |
+|---|---|---|---|---|
+| 1 | 25 | 0.0830 | 0.0577 | 0.2068 |
+| **1** | **50** | 0.0674 | **0.0444** | 0.1635 |
+| 2 | 25 | 0.0829 | 0.0581 | 0.2069 |
+| 2 | 50 | 0.0662 | 0.0453 | 0.1626 |
+
+| Validation | XGBoost | Logistic regression | Market price |
+|---|---|---|---|
+| Accuracy | 0.9027 | 0.9381 | 0.9646 |
+| Brier score | 0.0444 | 0.0547 | 0.0264 |
+| Log loss | 0.1635 | 0.1904 | 0.0899 |
+| ROC-AUC | 0.9643 | 0.9180 | 0.9875 |
+
+**What this shows**
+
+- XGBoost is better than logistic regression on Brier score, log loss and ROC-AUC, but
+  not on accuracy. **It does not beat the market price on any metric.**
+- It never gives a probability of 0.5 or more, so it answers NO for every market. Its
+  accuracy is exactly that of always answering NO.
+- Depth 1 and depth 2 with 50 trees differ by 0.0009 in Brier score, and log loss prefers
+  the other one. That is too close to call with 11 YES markets.
+- 50 trees beat 25 at both depths, so the models may still be learning too little.
+- The selected model's score is slightly too good, because it was chosen on these rows.
+- It uses only the price averages, their deviations and the last price. `price_points`
+  is not used, so the weakness of the baseline does not affect it.
+
+**The final test works once.** `--final-test SELECTION_RUN_ID` loads the saved model. Before
+scoring, it creates a record in `final_tests/`, named after a fingerprint of the test
+market IDs. Any later attempt on the same markets is refused, whatever the model, run ID,
+dataset folder or output folder, even if the first one crashed. Commit the record. Someone
+who deletes it or edits the code can still get around it, but Git would show that. A test
+set with even one market more or fewer counts as a different one. The guard covers
+XGBoost only, not the `--final-test` option of `baseline.py`.
+
+This test set was already used for the baseline on Day 7 and its results are described
+above, so it is weaker evidence than new data would be.
 
 ### Known risks
 
