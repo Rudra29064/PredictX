@@ -81,8 +81,8 @@ def test_agreed_runs_candidates_and_settings():
 @pytest.mark.parametrize(
     ("hidden", "layers", "parameters"),
     [
-        ([64, 32], ["Linear 9 64", "ReLU", "Linear 64 32", "ReLU", "Linear 32 1"], 2753),
-        ([8], ["Linear 9 8", "ReLU", "Linear 8 1"], 89),
+        ([64, 32], ["Linear 12 64", "ReLU", "Linear 64 32", "ReLU", "Linear 32 1"], 2945),
+        ([8], ["Linear 12 8", "ReLU", "Linear 8 1"], 113),
     ],
 )
 def test_layers_and_number_of_parameters(hidden, layers, parameters):
@@ -373,7 +373,7 @@ def test_saved_files_describe_the_selected_candidate(runs):
     history = read(run_dir, "training_history.json")["candidates"]
     results = comparison["candidates"]
     assert [each["hidden_layers"] for each in results] == pt.CANDIDATES
-    assert [each["parameters"] for each in results] == [2753, 89]
+    assert [each["parameters"] for each in results] == [2945, 113]
     chosen = results[pt.select_candidate(results)]
     assert comparison["selected"] == config["hidden_layers"] == chosen["hidden_layers"]
     assert report["metrics"]["pytorch"] == chosen["validation_metrics"]
@@ -698,7 +698,7 @@ def test_command_shows_both_candidates_and_the_disclosure(runs, monkeypatch, cap
     assert pt.main() == 0
     printed = capsys.readouterr().out
     assert printed.count("   selected") == 1
-    for text in ("64, 32", "2753", "optimistically biased", "PyTorch compared with market_price"):
+    for text in ("64, 32", "2945", "optimistically biased", "PyTorch compared with market_price"):
         assert text in printed
 
 

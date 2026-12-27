@@ -9,6 +9,7 @@ A working log of decisions, open questions and progress.
 - [ ] Is it regression, classification or forecasting? Which metric defines success?
 - [ ] Stay on Python 3.15 or rebuild `.venv` with 3.11?
 - [ ] Move the project out of OneDrive? Syncing `.venv` is slow and can lock files.
+- [ ] How can historical label-availability timestamps be obtained reliably for realistic backtesting?
 
 ## Decisions
 
@@ -32,15 +33,20 @@ A working log of decisions, open questions and progress.
 | 2026-12-25 | Measure the 24-hour change by `available_at`, with a 12-hour limit on price age | By `observed_at`, the two prices would be only 12 hours apart. An older price would not describe 24 hours |
 | 2026-12-25 | Remove `hours_since_last_price` | It was 12 for all 236 markets |
 | 2026-12-25 | Split by prediction time, keeping each event whole; never shuffle | Markets of one event share a result, and random rows would mix later markets into training |
-| 2026-12-25 | Fill missing values with training medians, for `rolling_mean_7` and `rolling_std_7` only | No other feature has gaps in this data. A gap elsewhere stops the build |
+| 2026-12-25 | Initially fill missing values with training medians for `rolling_mean_7` and `rolling_std_7` only (superseded on 2026-12-27) | No other feature had gaps in the original 236-market dataset |
 | 2026-12-25 | Compare every model with the market price itself | A model that cannot beat the price adds nothing to it |
 | 2026-12-25 | Score the test set only with `--final-test` | Each decision made after seeing test results makes them less trustworthy |
 | 2026-12-26 | XGBoost: use `min_child_weight=1`, not 5 | With 5, the 96 training rows hardly allow one split. Decided from training counts, before any training |
 | 2026-12-26 | XGBoost: one final test per set of test markets, recorded in `final_tests/` | A rule that can be avoided with a new run ID or folder does not protect the test set |
 | 2026-12-27 | PyTorch: compare a large and a small network | 2,753 parameters are many for 96 training rows, so a network with 89 is trained next to it |
 | 2026-12-27 | PyTorch: scale the features, but do not limit them to the training range | Chosen before training. Values far outside that range, as in `price_points`, therefore reach the network |
+| 2026-12-27 | Expand the historical dataset to May 24–June 8, 2025 | The earlier complete collection covered only June 1–8; the additional week increased coverage to 498 usable markets across 69 events |
+| 2026-12-27 | Impute all five potentially missing price-history features using training-only medians and add missing indicators | Missing history affects `price_change_24h`, rolling means and rolling standard deviations; indicators preserve information about unavailable history |
+| 2026-12-27 | Treat the new chronological split as preliminary, not a live backtest | Reliable historical label-availability timestamps are unavailable; `closedTime` and related fields do not establish when labels first became available |
 
 ## Progress
+
+The Day 9–10 model results below were produced on the earlier 236-market dataset. The expanded Day 12 dataset has not been used for model training or evaluation.
 
 ### 2026-12-24: Phase 1, setup
 
@@ -496,7 +502,7 @@ the fit, and are not evidence of quality on other markets:
   the validation prediction times.
 - **Small sample.** With 11 YES markets from 12 events, differences between the models are
   uncertain.
-- **CPU only.** CUDA was not tested.
+- **Model training used CPU.** CUDA performance was benchmarked separately on Kaggle on Day 11; the benchmark did not change these model results.
 - This is a research model. It is not ready for real use.
 
 **Files.** Each run is in `artifacts/pytorch/<run>/`, which is not in Git: `model.pt`,
@@ -505,16 +511,79 @@ and `manifest.json`. The tests are in `tests/test_pytorch_model.py`. The run was
 its code was committed, so its manifest says that the code does not match a commit. The
 fingerprint of the module is recorded there instead.
 
+### 2026-12-27: Day 11 — PyTorch GPU benchmark
+
+- Ran a separate PyTorch GPU benchmark on Kaggle.
+- Documented the CPU and GPU benchmark results and the benchmark methodology.
+- The benchmark was for performance comparison only. The current 498-market dataset was not used to train or evaluate a GPU model.
+- Benchmark artifacts are preserved locally under `artifacts/pytorch_kaggle_benchmark/`.
+
+### 2026-12-27: Day 12 — Data quality and chronological split
+
+**Expanded historical coverage.**
+
+- Added a complete closed-market collection for May 24–31, 2025.
+- Combined it with the existing June 1–8 collection.
+- Preprocessing retained 2,695 unique resolved markets across 914 events before price-history eligibility checks.
+- The final price-history dataset contains 498 usable markets from 69 events, covering scheduled end dates from May 24 to June 8, 2025.
+
+**Price-history collection.**
+
+- Retrieved price histories for 547 eligible markets.
+- 498 markets had usable histories and verified labels.
+- Collected 33,045 price points; 25,039 were retained after filtering.
+- All 20 API cross-checks passed. These checks compared selected price histories with the corresponding `as_of` responses; they do not independently validate every market.
+- No stale markets or collection failures were reported.
+
+**Feature engineering and missing values.**
+
+- Built 498 feature rows across 69 events.
+- Kept seven base predictors: `last_price`, `price_change_24h`, `rolling_mean_3`, `rolling_mean_7`, `rolling_std_3`, `rolling_std_7` and `price_points`.
+- Five price-history features can be missing when insufficient history is available.
+- Updated dataset preparation to impute these five features using medians calculated from training rows only, with a separate missing-value indicator for each.
+- Removed `price_history_days` because it duplicates information in `price_points`.
+
+**New chronological research split.**
+
+| Partition | Markets | Events | YES | NO |
+|---|---:|---:|---:|---:|
+| Training | 358 | 51 | 65 | 293 |
+| Validation | 105 | 10 | 9 | 96 |
+| Test | 35 | 8 | 8 | 27 |
+| **Total** | **498** | **69** | **82** | **416** |
+
+Events remain grouped within one partition, and the split is chronological without shuffling.
+
+**Label-availability limitation.**
+
+- At the start of validation, 216 of 358 training markets had closed.
+- At the start of test, none of the 105 validation markets had closed.
+- These are upper-bound indicators, not proof that labels were available at those times.
+- Investigation of Gamma and Data API responses found no reliable historical timestamp showing when each final label first became available.
+- `closedTime`, `umaEndDate` and `updatedAt` do not establish that exact availability time.
+- The new split is preliminary research data, not a realistic live backtest.
+
+**Validation and provenance.**
+
+- Updated dataset-preparation, baseline and PyTorch tests for the 12-predictor dataset schema.
+- Full test suite: 847 passed, 1 skipped.
+- One Starlette deprecation warning remains; it did not cause a test failure.
+- The dataset run records input/output fingerprints, code fingerprints, split counts and training-only imputation values.
+- No models were trained or evaluated on the new dataset. The test partition remains unused for Day 12 model development.
+
 ### Known risks
 
-- We only see today's `end_date`. An edited one would shift the prediction time.
-- A last bucket equal to the payout cannot be told from the payout. It is dropped
-  and counted as `ambiguous`. None has been seen so far.
-- `as_of` checks read the same stored series, so they are not independent evidence.
-- Only markets that ended with a verified result are included.
-- 236 usable markets, 30 of them YES, from 33 events are too few for reliable results.
-- The test set has 6 events, each with one YES, so one market can move a score a lot.
-- The `as_of` cross-check at prediction time has not yet run against the live API.
+- We only see today's `end_date`; a historical edit could shift the assumed prediction time.
+- Historical label-availability timestamps are unavailable. `closedTime`, `umaEndDate` and `updatedAt` do not prove when a label became observable.
+- The 498 usable markets come from only 69 events, so independent event-level evidence remains limited.
+- The current split is preliminary, not a realistic live backtest. By validation start, 216/358 training markets had closed; by test start, 0/105 validation markets had closed. These are upper-bound indicators, not verified label availability.
+- The current dataset has not been used for model training or evaluation. Keep its test partition untouched during development.
+- Historical model test results were already examined on the older 236-market dataset; do not treat them as fresh evidence or rerun them.
+- Price-history points are effectively around 12 hours apart; requesting 3-hour buckets does not guarantee 3-hour observations.
+- Only markets with verified resolved YES/NO outcomes are included.
+- The 20 price-history cross-checks passed, but they are spot checks, not independent validation of every record.
+- A last bucket equal to payout may be ambiguous and is dropped; none were observed in this run.
+- Older datasets may be unreproducible if raw inputs or code are missing. The `data/` directory is not in Git and needs backups.
 
 ## Next steps
 

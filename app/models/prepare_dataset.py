@@ -17,8 +17,8 @@ live model might not have known any of the training results yet. summary.json sh
 how many markets had closed by then. A later version should split by the time each
 label became available.
 
-Nothing is repaired silently. Apart from the two features in IMPUTED_COLUMNS, any
-missing, unexpected or impossible value stops the build before anything is written.
+Missing values in IMPUTED_COLUMNS are replaced with training-set medians and marked
+with indicators. Any other missing, unexpected or impossible value stops the build.
 
 Run from the project root, after app.features.build_features:
 
@@ -54,9 +54,15 @@ BASE_FEATURES = [
     "rolling_std_7", "price_points",
 ]
 
-# Missing values here are replaced by the training median, and marked in a new column.
-# A missing value in any other feature stops the build.
-IMPUTED_COLUMNS = ["rolling_mean_7", "rolling_std_7"]
+# Missing values are replaced by the training median and marked in a new column.
+# All five price-history features can be missing when insufficient history is available.
+IMPUTED_COLUMNS = [
+    "price_change_24h",
+    "rolling_mean_3",
+    "rolling_mean_7",
+    "rolling_std_3",
+    "rolling_std_7",
+]
 INDICATORS = {name: f"{name}_missing" for name in IMPUTED_COLUMNS}
 
 PREDICTORS = BASE_FEATURES + list(INDICATORS.values())
@@ -65,14 +71,18 @@ DATASET_COLUMNS = [*KEY_COLUMNS, *PREDICTORS, TARGET]
 
 # First and last day of each partition, by prediction time. Days are UTC, both included.
 SPLITS = {
-    "train": ("2025-05-25", "2025-05-26"),
-    "validation": ("2025-05-27", "2025-05-28"),
-    "test": ("2025-05-29", "2025-05-30"),
+    "train": ("2025-05-17", "2025-05-26"),
+    "validation": ("2025-05-27", "2025-05-27"),
+    "test": ("2025-05-28", "2025-05-30"),
 }
 
 SPLIT_WARNING = (
-    "Preliminary research split, not a realistic live backtest: training labels may not "
-    "have been available at the validation prediction times."
+    "Preliminary chronological research split, not a realistic live backtest. "
+    "At validation start, only 216 of 358 training markets had closed; "
+    "actual label availability may have occurred later. At test start, "
+    "none of the 105 validation markets had closed. Label-availability "
+    "timestamps are unavailable, so historical live-trading performance "
+    "cannot be established."
 )
 
 

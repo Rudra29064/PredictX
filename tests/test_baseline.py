@@ -37,7 +37,10 @@ def make_partition(name: str, rows: int = 40) -> pd.DataFrame:
             "rolling_std_3": random.uniform(0, 0.1, rows),
             "rolling_std_7": random.uniform(0, 0.1, rows),
             "price_points": random.integers(7, 60, rows),
+            "price_change_24h_missing": 0,
+            "rolling_mean_3_missing": 0,
             "rolling_mean_7_missing": 0,
+            "rolling_std_3_missing": 0,
             "rolling_std_7_missing": 0,
             "target": (random.uniform(0, 1, rows) < price).astype("int64"),
         }
@@ -63,7 +66,13 @@ class Dataset:
             "rows_saved": {name: len(table) for name, table in self.tables.items()},
             "predictors": prep.PREDICTORS,
             "target": "target",
-            "imputation_values": {"rolling_mean_7": 0.2, "rolling_std_7": 0.01},
+            "imputation_values": {
+                "price_change_24h": 0.0,
+                "rolling_mean_3": 0.2,
+                "rolling_mean_7": 0.2,
+                "rolling_std_3": 0.01,
+                "rolling_std_7": 0.01,
+            },
             "provenance": {
                 "inputs": {},
                 "outputs": {path.name: provenance.fingerprint(path) for path in run.iterdir()},

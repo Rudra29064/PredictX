@@ -38,8 +38,8 @@ def make_features() -> pd.DataFrame:
             "price_history_days": (19 + number) / 2,
         }
     )
-    table.loc[0, ["rolling_mean_7", "rolling_std_7"]] = NAN
-    table.loc[0, "price_points"] = 3
+    table.loc[0, prep.IMPUTED_COLUMNS] = NAN
+    table.loc[0, "price_points"] = 2
     return table
 
 
@@ -229,10 +229,20 @@ def test_labels_with_other_columns_are_refused():
 # --- Predictors ---
 
 
-def test_predictors_are_exactly_the_nine_agreed_ones():
+def test_predictors_are_exactly_the_twelve_agreed_ones():
     assert prep.PREDICTORS == [
-        "last_price", "price_change_24h", "rolling_mean_3", "rolling_mean_7", "rolling_std_3",
-        "rolling_std_7", "price_points", "rolling_mean_7_missing", "rolling_std_7_missing",
+        "last_price",
+        "price_change_24h",
+        "rolling_mean_3",
+        "rolling_mean_7",
+        "rolling_std_3",
+        "rolling_std_7",
+        "price_points",
+        "price_change_24h_missing",
+        "rolling_mean_3_missing",
+        "rolling_mean_7_missing",
+        "rolling_std_3_missing",
+        "rolling_std_7_missing",
     ]
 
 
@@ -285,10 +295,10 @@ def test_impossible_feature_value_is_refused(bad):
 
 
 def with_gaps(*rows: int) -> pd.DataFrame:
-    """Features in which these rows, as well as row 0, have fewer than 7 prices."""
+    """These rows, as well as row 0, have fewer than 3 eligible prices."""
     features = make_features()
     features.loc[list(rows), prep.IMPUTED_COLUMNS] = NAN
-    features.loc[list(rows), "price_points"] = 4
+    features.loc[list(rows), "price_points"] = 2
     return features
 
 
@@ -299,7 +309,13 @@ def test_medians_come_from_training_rows_only(inputs):
     run_dir = inputs.prepare()
     tables = read(run_dir)
     # By hand: training rows 1, 2 and 3 have values, so the median is that of row 2.
-    expected = {"rolling_mean_7": 0.03 + 2 * 0.05, "rolling_std_7": 2 * 0.02}
+    expected = {
+    "price_change_24h": -0.03,
+    "rolling_mean_3": 0.14,
+    "rolling_mean_7": 0.13,
+    "rolling_std_3": 0.02,
+    "rolling_std_7": 0.04,
+}
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["imputation_values"] == pytest.approx(expected)
     for name, market in (("train", "100"), ("validation", "104"), ("test", "109")):
@@ -333,12 +349,13 @@ def test_indicators_mark_only_replaced_values_and_others_are_unchanged(run_dir):
     )
 
 
-@pytest.mark.parametrize("name", ["price_change_24h", "rolling_mean_3", "rolling_std_3"])
-def test_gap_in_a_feature_without_an_indicator_is_refused(name):
+def test_gap_in_a_feature_without_an_indicator_is_refused():
     table = joined()
-    table.loc[5, name] = NAN
-    with pytest.raises(prep.DatasetError, match=f"{name}.*no indicator column"):
-        prep.impute(table, {"rolling_mean_7": 0.1, "rolling_std_7": 0.1})
+    table.loc[5, "last_price"] = NAN
+    medians = prep.fit_medians(table)
+
+    with pytest.raises(prep.DatasetError, match="last_price.*no indicator column"):
+        prep.impute(table, medians)
 
 
 def test_column_without_any_training_value_is_refused():
@@ -359,7 +376,7 @@ def test_impute_does_not_change_its_input():
 def test_partitions_follow_the_dates_in_order(run_dir):
     tables = read(run_dir)
     assert {name: len(table) for name, table in tables.items()} == {
-        "train": 4, "validation": 4, "test": 4
+        "train": 4, "validation": 2, "test": 6
     }
     assert tables["train"]["prediction_time"].max() < tables["validation"]["prediction_time"].min()
     assert tables["validation"]["prediction_time"].max() < tables["test"]["prediction_time"].min()
@@ -372,8 +389,8 @@ def test_partitions_follow_the_dates_in_order(run_dir):
         ("2025-05-25T00:00:00Z", "train"),
         ("2025-05-26T23:59:59.999999Z", "train"),
         ("2025-05-27T00:00:00Z", "validation"),
-        ("2025-05-28T23:59:59.999999Z", "validation"),
-        ("2025-05-29T00:00:00Z", "test"),
+        ("2025-05-27T23:59:59.999999Z", "validation"),
+        ("2025-05-28T00:00:00Z", "test"),
         ("2025-05-30T23:59:59.999999Z", "test"),
         ("2025-05-26T21:00:00-04:00", "validation"),  # 27 May at 01:00 in UTC.
     ],
@@ -387,7 +404,7 @@ def test_days_begin_and_end_at_midnight_utc(moment, partition):
     assert [name for name, part in parts.items() if "999" in set(part["market_id"])] == [partition]
 
 
-@pytest.mark.parametrize("moment", ["2025-05-24T23:59:59Z", "2025-05-31T00:00:00Z"])
+@pytest.mark.parametrize("moment", ["2025-05-16T23:59:59Z", "2025-05-31T00:00:00Z"])
 def test_market_outside_every_period_is_refused_not_dropped(moment):
     table = joined()
     table.loc[0, ["event_id", "prediction_time"]] = ["999", pd.Timestamp(moment)]
@@ -410,7 +427,7 @@ def test_no_event_is_shared_between_saved_partitions(run_dir):
 @pytest.mark.parametrize("change", ["one class", "empty"])
 def test_partition_needs_both_classes(change):
     table = joined()
-    in_test = table["prediction_time"] >= pd.Timestamp("2025-05-29", tz="UTC")
+    in_test = table["prediction_time"] >= pd.Timestamp("2025-05-28", tz="UTC")
     if change == "one class":
         table.loc[in_test, "target"] = 0
     else:
@@ -446,7 +463,7 @@ def test_summary_describes_the_saved_tables(run_dir):
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["rows"] == 12
     assert summary["predictors"] == prep.PREDICTORS
-    assert summary["split"]["periods"]["validation"] == ["2025-05-27", "2025-05-28"]
+    assert summary["split"]["periods"]["validation"] == ["2025-05-27", "2025-05-27"]
     assert "not a realistic live backtest" in summary["split"]["warning"]
     train = summary["partitions"]["train"]
     assert (train["rows"], train["events"], train["yes"], train["no"]) == (4, 2, 2, 2)
@@ -479,7 +496,7 @@ def test_manifest_records_inputs_outputs_and_this_module(run_dir, inputs):
     opened, manifest = provenance.open_run(inputs.out)
     assert opened == run_dir
     assert (manifest["features_run"], manifest["price_history_run"]) == ("f1", "p1")
-    assert manifest["rows_saved"] == {"train": 4, "validation": 4, "test": 4}
+    assert manifest["rows_saved"] == {"train": 4, "validation": 2, "test": 6}
     recorded = manifest["provenance"]
     assert set(recorded["outputs"]) == {path.name for path in run_dir.iterdir()} - {
         "manifest.json"

@@ -3,10 +3,13 @@
 A machine learning prediction application with an API and an interactive
 dashboard.
 
-> **Status:** the data pipeline works. It collects resolved Polymarket markets and
-> their earlier prices. Logistic regression, XGBoost and PyTorch models have been trained.
-> **None of them beats the market-price baseline on validation.** The API and dashboard are
-> planned, not yet implemented.
+> **Status:** the data pipeline works and currently contains 498 usable markets
+> from 69 events, with historical price features and verified labels.
+> Logistic regression, XGBoost and PyTorch models have been trained on an
+> earlier, smaller dataset. None beat the market-price baseline on validation.
+> Day 12 expanded the dataset and improved chronological splitting and
+> missing-value handling. The new dataset has not been used for model
+> evaluation. The API and dashboard are planned, not yet implemented.
 
 ## Architecture
 
@@ -57,7 +60,7 @@ Planned next: a FastAPI service that stores predictions in SQLite, and a Streaml
 | Backend | FastAPI, SQLite, SQLAlchemy |
 | Dashboard | Streamlit, Plotly |
 | Testing | Pytest |
-| GPU training (planned, not used so far) | Kaggle |
+| GPU benchmarking | Kaggle |
 
 ## Setup (Windows PowerShell)
 
@@ -78,6 +81,8 @@ python -m venv .venv
 
 ```powershell
 # 1. Download closed markets by scheduled end date (uses the network)
+.\.venv\Scripts\python.exe -m app.data.collect_markets --closed --all --end-date-min 2025-05-24 --end-date-max 2025-05-31
+
 .\.venv\Scripts\python.exe -m app.data.collect_markets --closed --all --end-date-min 2025-06-01 --end-date-max 2025-06-08
 
 # 2. Clean and label them
@@ -105,6 +110,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m scripts.evaluate_validation
 
 # 9. Train two PyTorch networks and select one on validation (fixed run IDs, CPU)
+# PyTorch GPU performance was benchmarked separately on Kaggle
 .\.venv\Scripts\python.exe -m app.models.pytorch_model
 
 # Check whether a run's files, inputs and code are unchanged
@@ -115,7 +121,7 @@ Every run writes to a new folder and never overwrites an earlier one. Its
 `manifest.json` records the code version, settings, and fingerprints of its inputs
 and outputs.
 
-## Results so far
+## Historical model results (earlier 236-market dataset)
 
 The models are compared with the market's own forecast (probability of YES = last price).
 Lower is better for Brier score and log loss.
@@ -156,22 +162,16 @@ scored once; `--final-test` exists so that it is not used by accident.
 
 ## Current limitations
 
-- **The dataset is small.** It covers one week in June 2025: 236 usable markets from
-  33 events, of which 30 resolved YES. The model learned from only 96 of them.
-- **The split is preliminary, not a live backtest.** Only 1 of 96 training markets had
-  closed when the validation period begins, so a live model could not have learned from
-  the others yet.
-- **Known leaks are removed, but others cannot be ruled out.** For example, the API
-  shows only today's version of a market's end date, which sets the prediction time.
-- **Prices are coarse.** For these markets they are 12 hours apart, and the API does
-  not document exactly when in that window a price was seen.
-- **Only resolved markets are included**, so the data does not represent all markets.
-- **Old datasets are not always reproducible.** Rebuilding needs the original raw
-  files, which are not in Git, and runs made before provenance was added did not
-  record their inputs.
+- **The dataset is still small.** It currently contains 498 usable markets from 69 events, covering scheduled market end dates from May 24 to June 8, 2025. The dataset has 82 YES labels and 416 NO labels.
+- **The chronological split is preliminary, not a realistic live backtest.** Training contains 358 markets from 51 events, validation contains 105 markets from 10 events, and test contains 35 markets from 8 events. At the start of validation, only 216 of 358 training markets had closed. At the start of test, none of the 105 validation markets had closed.
+- **Actual label availability is unknown.** A market's `closedTime`, `umaEndDate`, or `updatedAt` does not reliably establish when its final label first became available. The current split therefore cannot establish historical live-trading performance.
+- **The new dataset has not been evaluated with models.** Existing model results above come from an earlier, smaller dataset. The current test partition must remain unused during model development.
+- **Known leakage risks are reduced, but others cannot be ruled out.** For example, the API exposes today's version of a market's end date, which is used to determine the prediction time.
+- **Prices are coarse.** The collected price history is effectively around 12 hours apart. The API request asks for 3-hour buckets, but the pipeline assumes a maximum price age of 12 hours.
+- **Only resolved markets are included**, so the dataset does not represent all markets.
+- **Old datasets are not always reproducible.** Rebuilding needs the original raw files, which are not in Git, and runs made before provenance was added did not record their inputs.
 
 See [PROJECT_NOTES.md](PROJECT_NOTES.md) for the decisions and evidence.
-
 ## Project structure
 
 ```text
