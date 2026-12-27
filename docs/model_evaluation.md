@@ -164,3 +164,61 @@ what the market already says, which fits with it not beating the market.
   may look different.
 
 The XGBoost final test has not been run, and nothing here is a reason to run it.
+
+## CPU vs GPU benchmark (Day 11)
+
+This experiment compares the same PyTorch model-selection pipeline on a CPU and an NVIDIA Tesla T4 GPU using Kaggle. It uses the existing training and validation partitions. **The test partition was not included or used.**
+
+| | CPU | GPU |
+|---|---|---|
+| Run | `20261227T185809_109289Z` | `20261227T185814_754772Z` |
+| Device | CPU | CUDA (`cuda:0`) |
+| Hardware | Kaggle CPU | NVIDIA Tesla T4 |
+| Total runtime | 5.64 seconds | 6.74 seconds |
+| Selected architecture | `[64, 32]` | `[64, 32]` |
+| Best epoch | 127 | 127 |
+| Training epochs | 177 | 177 |
+
+### Validation results
+
+| Metric | CPU | GPU |
+|---|---:|---:|
+| Accuracy | 0.92920354 | 0.92920354 |
+| Brier score | 0.0413245443 | 0.0413245444 |
+| Log loss | 0.1228134953 | 0.1228134946 |
+| ROC-AUC | 0.98039216 | 0.98039216 |
+
+The results are effectively identical. Minor differences in floating-point calculations are expected between devices.
+
+### Findings
+
+- **The CPU was faster for this workload.** It completed the experiment in 5.64 seconds, compared with 6.74 seconds on the GPU. The GPU took approximately 19.4% longer.
+- **The selected model was identical.** Both devices selected the `[64, 32]` architecture and restored the checkpoint from epoch 127.
+- **CUDA execution worked correctly.** Both candidate architectures trained and produced valid probabilities on the GPU during the preliminary dry run.
+- **GPU acceleration did not help at this workload size.** With only 96 training rows and nine input features, GPU setup and execution overhead outweighed any computational savings in this experiment.
+
+### Reproducibility and integrity
+
+Both experiment manifests recorded:
+
+- Git commit: `b2753a94a7ba4d7146824662d767c729262aeee5`
+- Identical source-code SHA-256 fingerprints.
+- Identical training, validation and reference-model input fingerprints.
+- PyTorch version: `2.11.0+cu130`.
+- Python version: `3.13.16`.
+- Scikit-learn version: `1.10.0`.
+- Random seed: `42`.
+- `test_set_used: false`.
+- Successful completion with no recorded errors.
+
+All five output files in each run passed SHA-256 integrity verification after transfer from Kaggle.
+
+### Interpretation and limitations
+
+This benchmark demonstrates that the project supports both CPU and CUDA training with consistent model-selection results. It does **not** demonstrate a GPU speed advantage.
+
+The timings cover the complete model-selection experiment, including setup and evaluation overhead. They are not isolated measurements of training throughput or GPU kernel performance.
+
+The experiment also uses the same small dataset and validation partition as the original PyTorch experiment. It is an execution benchmark, not an independent evaluation of predictive performance.
+
+The market-price baseline still outperforms PyTorch on all four validation metrics. GPU execution does not change that conclusion.
