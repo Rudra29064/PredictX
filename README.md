@@ -4,8 +4,9 @@ A machine learning prediction application with an API and an interactive
 dashboard.
 
 > **Status:** the data pipeline works. It collects resolved Polymarket markets and
-> their earlier prices. Logistic regression and XGBoost models have been trained, and do
-> **not** beat the market price. The API and dashboard are planned, not yet implemented.
+> their earlier prices. Logistic regression, XGBoost and PyTorch models have been trained.
+> **None of them beats the market-price baseline on validation.** The API and dashboard are
+> planned, not yet implemented.
 
 ## Architecture
 
@@ -18,9 +19,14 @@ collect_markets -> preprocess -> collect_price_history -> build_features
 raw/markets      market_tables    prices + labels           features
                                                                |
                                                                v
-                                             prepare_dataset -> baseline -> XGBoost
+                                                        prepare_dataset
                                                                |
-                                         planned: PyTorch -> API -> dashboard
+                                         +---------------------+---------------------+
+                                         |                     |                     |
+                                         v                     v                     v
+                               Logistic Regression         XGBoost               PyTorch
+
+                                                   planned: API -> dashboard
 ```
 
 1. **Collect markets:** save every API response unchanged.
@@ -37,8 +43,10 @@ raw/markets      market_tables    prices + labels           features
    been run.
 8. **Validation diagnostics (Day 9):** examine the errors, calibration and feature
    importance of the saved models, without training or tuning anything.
+9. **PyTorch (Day 10):** train two small neural networks on the CPU, and select one on
+   validation. The test set was not used.
 
-Planned next: a PyTorch model compared with these, a FastAPI service that stores predictions in SQLite, and a Streamlit dashboard.
+Planned next: a FastAPI service that stores predictions in SQLite, and a Streamlit dashboard.
 
 ## Tech stack
 
@@ -49,7 +57,7 @@ Planned next: a PyTorch model compared with these, a FastAPI service that stores
 | Backend | FastAPI, SQLite, SQLAlchemy |
 | Dashboard | Streamlit, Plotly |
 | Testing | Pytest |
-| GPU training | Kaggle |
+| GPU training (planned, not used so far) | Kaggle |
 
 ## Setup (Windows PowerShell)
 
@@ -96,6 +104,9 @@ python -m venv .venv
 # 8. Examine the saved models on validation (the run IDs are fixed in the script)
 .\.venv\Scripts\python.exe -m scripts.evaluate_validation
 
+# 9. Train two PyTorch networks and select one on validation (fixed run IDs, CPU)
+.\.venv\Scripts\python.exe -m app.models.pytorch_model
+
 # Check whether a run's files, inputs and code are unchanged
 .\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
 ```
@@ -109,19 +120,28 @@ and outputs.
 The models are compared with the market's own forecast (probability of YES = last price).
 Lower is better for Brier score and log loss.
 
-| Validation: 113 markets, 11 YES | XGBoost | Logistic regression | Market price |
-|---|---|---|---|
-| Accuracy | 0.903 | 0.938 | **0.965** |
-| Brier score | 0.044 | 0.055 | **0.026** |
-| Log loss | 0.164 | 0.190 | **0.090** |
-| ROC-AUC | 0.964 | 0.918 | **0.988** |
+| Validation: 113 markets, 11 YES | PyTorch | XGBoost | Logistic regression | Market price |
+|---|---|---|---|---|
+| Accuracy | 0.929 | 0.903 | 0.938 | **0.965** |
+| Brier score | 0.041 | 0.044 | 0.055 | **0.026** |
+| Log loss | 0.123 | 0.164 | 0.190 | **0.090** |
+| ROC-AUC | 0.980 | 0.964 | 0.918 | **0.988** |
+
+The market price is better than every model on all four metrics. PyTorch is better than
+XGBoost on all four, and better than logistic regression on all except accuracy.
+
+The PyTorch network has 2,753 parameters but learned from only 96 markets, so it may be
+overfitted and may not work as well on new markets. Validation was used both to stop its
+training and to choose it from two candidates, so its results may be optimistically biased
+by an unknown amount. It has not been scored on the test set.
 
 XGBoost was selected from four candidates using these same validation rows, so its reported
 validation performance may be optimistically biased. It answers NO for every market, which
 alone gives 0.903 accuracy. Its final test has not been run.
 
 See [Model evaluation on validation](docs/model_evaluation.md) for confusion matrices,
-calibration, feature importance and limitations.
+calibration, feature importance and limitations of the XGBoost and logistic regression
+models.
 
 | Final test: 27 markets, 6 YES | Logistic regression | Market price |
 |---|---|---|

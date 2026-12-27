@@ -37,6 +37,8 @@ A working log of decisions, open questions and progress.
 | 2026-12-25 | Score the test set only with `--final-test` | Each decision made after seeing test results makes them less trustworthy |
 | 2026-12-26 | XGBoost: use `min_child_weight=1`, not 5 | With 5, the 96 training rows hardly allow one split. Decided from training counts, before any training |
 | 2026-12-26 | XGBoost: one final test per set of test markets, recorded in `final_tests/` | A rule that can be avoided with a new run ID or folder does not protect the test set |
+| 2026-12-27 | PyTorch: compare a large and a small network | 2,753 parameters are many for 96 training rows, so a network with 89 is trained next to it |
+| 2026-12-27 | PyTorch: scale the features, but do not limit them to the training range | Chosen before training. Values far outside that range, as in `price_points`, therefore reach the network |
 
 ## Progress
 
@@ -418,6 +420,90 @@ price and the rolling means are almost the same, so their order means little.
 **Files.** The script is `scripts/evaluate_validation.py`, and its tests are in
 `tests/test_evaluate_validation.py`. Each run writes `validation_diagnostics.json` and
 `manifest.json` to a new folder, `artifacts/evaluation/<run>/`, which is not in Git.
+
+### 2026-12-27: Day 10 — PyTorch model
+
+`app/models/pytorch_model.py` trains two neural networks on the training rows, and selects
+one on validation. **The market price is better than the selected network on all four
+metrics.**
+
+| | Run |
+|---|---|
+| PyTorch | `20261227T165023_648449Z` |
+| Dataset | `20261225T212308_097985Z` (training and validation only) |
+| XGBoost, for comparison | `20261226T171911_146397Z` |
+
+**How it works.** The nine input features pass through layers of weighted sums, with ReLU
+activation functions between the hidden layers. ReLU replaces negative activations with
+zero. The final layer produces a logit, which is converted into a YES probability using
+sigmoid. In every epoch, all training rows are predicted and each weight is moved a little
+to reduce the error.
+
+**Settings.** PyTorch 2.16.0+cpu on the CPU with one thread, seed 42. `StandardScaler` fitted
+on the training rows only, and saved with the weights. `BCEWithLogitsLoss` without
+`pos_weight`. Adam with learning rate 0.001 and weight decay 0.01. All training rows in one
+batch. At most 500 epochs; training stops after 50 without a lower validation log loss, and
+the best epoch is restored. The threshold is 0.5.
+
+**Selection rule:** lowest validation Brier score, then log loss, then fewer parameters.
+
+**The two candidates**
+
+| Network | Parameters | Best epoch | Epochs run | Validation Brier | Validation log loss |
+|---|---|---|---|---|---|
+| **9 → 64 → 32 → 1** (selected) | 2,753 | 127 | 177 | **0.0413** | **0.1228** |
+| 9 → 8 → 1 | 89 | 500 | 500 | 0.0446 | 0.1349 |
+
+The small network was at its best in the last epoch allowed, so it may not have finished
+learning.
+
+**Training results**, on the 96 rows that the networks learned from (13 YES). They describe
+the fit, and are not evidence of quality on other markets:
+
+| Training | 9 → 64 → 32 → 1 | 9 → 8 → 1 |
+|---|---|---|
+| Accuracy | 0.9167 | 0.9271 |
+| Brier score | 0.0545 | 0.0569 |
+| Log loss | 0.1901 | 0.1957 |
+| ROC-AUC | 0.9666 | 0.9629 |
+
+**Validation results** of the selected network (113 markets, 11 YES, 102 NO):
+
+| Validation | PyTorch | XGBoost | Logistic regression | Market price |
+|---|---|---|---|---|
+| Accuracy | 0.9292 | 0.9027 | 0.9381 | 0.9646 |
+| Brier score | 0.0413 | 0.0444 | 0.0547 | 0.0264 |
+| Log loss | 0.1228 | 0.1635 | 0.1904 | 0.0899 |
+| ROC-AUC | 0.9804 | 0.9643 | 0.9180 | 0.9875 |
+
+- PyTorch is better than XGBoost on all four metrics.
+- PyTorch is better than logistic regression on Brier score, log loss and ROC-AUC, but not
+  on accuracy.
+- The market price is better than PyTorch on all four metrics.
+- PyTorch answers YES for 9 markets. Always answering NO scores 0.9027 accuracy.
+
+**Limits of this evidence**
+
+- **Risk of overfitting.** The selected network has 2,753 parameters and only 96 training
+  rows, so it may not generalize to new markets. Its validation scores are better than its
+  training scores, but that does not remove the risk: the two periods hold different
+  markets, and validation was used to choose the network.
+- **Validation was used twice,** for early stopping and for choosing the candidate. The
+  results may be optimistically biased. The size of any bias is unknown.
+- **No test result.** The test partition was not opened, fingerprinted, scored or used in
+  this experiment, so there is no independent evidence of performance.
+- **Preliminary split, not a live backtest.** Training labels may not have been available at
+  the validation prediction times.
+- **Small sample.** With 11 YES markets from 12 events, differences between the models are
+  uncertain.
+- **CPU only.** CUDA was not tested.
+- This is a research model. It is not ready for real use.
+
+**Files.** Each run is in `artifacts/pytorch/<run>/`, which is not in Git: `model.pt`,
+`model_config.json`, `candidates.json`, `training_history.json`, `validation_metrics.json`
+and `manifest.json`. The tests are in `tests/test_pytorch_model.py`. The run was made before
+its code was committed, so its manifest says that the code does not match a commit. The
+fingerprint of the module is recorded there instead.
 
 ### Known risks
 
