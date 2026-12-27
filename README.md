@@ -33,7 +33,10 @@ raw/markets      market_tables    prices + labels           features
 5. **Prepare the dataset:** join features with labels, and split by time into training,
    validation and test without dividing any event.
 6. **Baseline model:** train logistic regression and compare it with the market price.
-7. **XGBoost:** train four settings, select one on validation, and test it only once.
+7. **XGBoost:** train four settings and select one on validation. Its one final test has not
+   been run.
+8. **Validation diagnostics (Day 9):** examine the errors, calibration and feature
+   importance of the saved models, without training or tuning anything.
 
 Planned next: a PyTorch model compared with these, a FastAPI service that stores predictions in SQLite, and a Streamlit dashboard.
 
@@ -90,6 +93,9 @@ python -m venv .venv
 # 7. Train four XGBoost models and select one on validation
 .\.venv\Scripts\python.exe -m app.models.xgboost_model
 
+# 8. Examine the saved models on validation (the run IDs are fixed in the script)
+.\.venv\Scripts\python.exe -m scripts.evaluate_validation
+
 # Check whether a run's files, inputs and code are unchanged
 .\.venv\Scripts\python.exe -m app.provenance data/processed/features/<run_id>
 ```
@@ -110,9 +116,12 @@ Lower is better for Brier score and log loss.
 | Log loss | 0.164 | 0.190 | **0.090** |
 | ROC-AUC | 0.964 | 0.918 | **0.988** |
 
-XGBoost was selected from four settings on these same rows, so its scores are slightly too
-good. It answers NO for every market, which alone gives 0.903 accuracy. Its final test has
-not been run.
+XGBoost was selected from four candidates using these same validation rows, so its reported
+validation performance may be optimistically biased. It answers NO for every market, which
+alone gives 0.903 accuracy. Its final test has not been run.
+
+See [Model evaluation on validation](docs/model_evaluation.md) for confusion matrices,
+calibration, feature importance and limitations.
 
 | Final test: 27 markets, 6 YES | Logistic regression | Market price |
 |---|---|---|

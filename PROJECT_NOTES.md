@@ -325,7 +325,8 @@ fewer trees. The selected model is not trained again on training plus validation
 - Depth 1 and depth 2 with 50 trees differ by 0.0009 in Brier score, and log loss prefers
   the other one. That is too close to call with 11 YES markets.
 - 50 trees beat 25 at both depths, so the models may still be learning too little.
-- The selected model's score is slightly too good, because it was chosen on these rows.
+- The selected model's validation results may be optimistically biased, because it was
+  chosen on these same rows. The size of any bias is unknown.
 - It uses only the price averages, their deviations and the last price. `price_points`
   is not used, so the weakness of the baseline does not affect it.
 
@@ -339,6 +340,84 @@ XGBoost only, not the `--final-test` option of `baseline.py`.
 
 This test set was already used for the baseline on Day 7 and its results are described
 above, so it is weaker evidence than new data would be.
+
+### 2026-12-27: Day 9 — Validation diagnostics
+
+`scripts/evaluate_validation.py` examines the saved models on the validation rows. **No
+training or tuning took place on Day 9, and the XGBoost final test remains unused.** The
+full explanation is in `docs/model_evaluation.md`.
+
+| | Run |
+|---|---|
+| Dataset | `20261225T212308_097985Z` (validation only) |
+| Logistic regression | `20261225T215024_780040Z` |
+| XGBoost | `20261226T171911_146397Z` |
+| Evaluation | `20261227T154525_974875Z` |
+
+**Results** on validation (113 markets, 12 events, 11 YES), at the fixed threshold of 0.5:
+
+| | XGBoost | Logistic regression | Market price |
+|---|---|---|---|
+| TN / FP / FN / TP | 102 / 0 / 11 / 0 | 99 / 3 / 4 / 7 | 102 / 0 / 4 / 7 |
+| Accuracy | 0.903 | 0.938 | 0.965 |
+| Precision | undefined | 0.700 | 1.000 |
+| Recall | 0.000 | 0.636 | 0.636 |
+| F1 | 0.000 | 0.667 | 0.778 |
+| Brier score | 0.044 | 0.055 | 0.026 |
+| Log loss | 0.164 | 0.190 | 0.090 |
+| ROC-AUC | 0.964 | 0.918 | 0.988 |
+
+- **Neither model beats the market price on any metric.** Logistic regression equals it on
+  recall only.
+- **Neither model is clearly better than the other.** XGBoost has the better Brier score,
+  log loss and ROC-AUC, and logistic regression the better accuracy, recall and F1.
+- XGBoost never answers YES. Its precision is therefore undefined, and its accuracy is
+  that of always answering NO.
+
+**Calibration**, as number of markets, average prediction and actual share of YES:
+
+| Bin | XGBoost | Logistic regression | Market price |
+|---|---|---|---|
+| 0.0 to 0.2 | 100, 0.052, 0.010 | 81, 0.030, 0.012 | 97, 0.021, 0.000 |
+| 0.2 to 0.4 | 1, 0.329, 1.000 | 21, 0.274, 0.143 | 5, 0.263, 0.600 |
+| 0.4 to 0.6 | 12, 0.444, 0.750 | 2, 0.481, 0.000 | 4, 0.455, 0.250 |
+| 0.6 to 0.8 | empty | 2, 0.738, 0.500 | 1, 0.750, 1.000 |
+| 0.8 to 1.0 | empty | 7, 0.981, 0.857 | 6, 0.916, 1.000 |
+
+XGBoost's probabilities run only from 0.051 to 0.464, and look too cautious in both
+directions. Logistic regression can be confident and wrong: it gave market `541466` 0.926,
+and the result was NO. Most bins hold only a few markets, so these are hints.
+
+**XGBoost feature importance**, as average gain and number of splits:
+
+| Feature | Average gain | Splits |
+|---|---|---|
+| `last_price` | 6.88 | 25 |
+| `rolling_mean_7` | 6.17 | 5 |
+| `rolling_mean_3` | 4.99 | 16 |
+| `rolling_std_7` | 2.22 | 3 |
+| `rolling_std_3` | 2.05 | 1 |
+
+The other four predictors are not used. **Importance does not imply causation.** It shows
+what these trees used on the training rows, not what makes a market resolve YES. The last
+price and the rolling means are almost the same, so their order means little.
+
+**Limits of this evidence**
+
+- **Small sample.** There are only 11 YES markets. Markets of one event depend on each
+  other, so 12 events hold less independent evidence than 113 markets suggest.
+- **Class imbalance.** 90.3% of the markets are NO, so always answering NO already scores
+  0.903 accuracy.
+- **Selection on validation.** XGBoost was selected from four candidates using these same
+  rows, so its results may be optimistically biased. The size of any bias is unknown.
+- **Preliminary split, not a live backtest.** Only 1 of 96 training markets had closed when
+  validation begins, so a live model could not have learned from the rest yet.
+- These results describe these markets only. They do not show how either model would
+  perform on future markets.
+
+**Files.** The script is `scripts/evaluate_validation.py`, and its tests are in
+`tests/test_evaluate_validation.py`. Each run writes `validation_diagnostics.json` and
+`manifest.json` to a new folder, `artifacts/evaluation/<run>/`, which is not in Git.
 
 ### Known risks
 
