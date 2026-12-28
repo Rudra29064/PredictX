@@ -485,6 +485,22 @@ def test_unsuitable_saved_models_are_refused(runs):
         pt.load_model(run_dir)
 
 
+def test_network_with_other_features_uses_its_own_names_and_order(tmp_path):
+    """The saved models learned from 9 features, and PREDICTORS now lists 12."""
+    names = ["price_points", "last_price"]
+    model = pt.YesNoNetwork([8], names)
+    model.scale.copy_(torch.tensor([10.0, 1.0]))
+    torch.save(pt._copy_state(model), tmp_path / "model.pt")
+    loaded = pt._read_model(tmp_path / "model.pt", [8], names)
+    table = make_partition("train")
+    inputs = []
+    loaded.layers.register_forward_hook(lambda module, given, result: inputs.append(given[0]))
+    np.testing.assert_array_equal(pt.predict_yes(loaded, table), pt.predict_yes(model, table))
+    np.testing.assert_allclose(inputs[0].numpy(), table[names] / [10, 1], rtol=1e-6)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        pt._read_model(tmp_path / "model.pt", [8])
+
+
 def test_other_build_of_the_same_pytorch_is_accepted(runs):
     run_dir = runs.select()
     build = f"{torch.__version__.split('+')[0]}+other"

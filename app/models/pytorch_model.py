@@ -131,15 +131,19 @@ def load_rivals(xgboost_dir: Path, dataset_dir: Path, validation: pd.DataFrame) 
 
 
 class YesNoNetwork(nn.Module):
-    """Scales the nine features, and returns one logit per market.
+    """Scales the features, and returns one logit per market.
 
     The scaler's numbers are buffers: saved together with the weights, but never trained.
     So the network takes unscaled features, and cannot be used with the wrong scaling.
+
+    It remembers the names of its features, because a saved network may have learned from
+    other ones than PREDICTORS lists today.
     """
 
-    def __init__(self, hidden_layers: list[int]) -> None:
+    def __init__(self, hidden_layers: list[int], features: list[str] = PREDICTORS) -> None:
         super().__init__()
-        size = len(PREDICTORS)
+        self.feature_names = list(features)
+        size = len(self.feature_names)
         self.register_buffer("mean", torch.zeros(size, dtype=torch.float64))
         self.register_buffer("scale", torch.ones(size, dtype=torch.float64))
         layers: list[nn.Module] = []
@@ -164,12 +168,14 @@ def count_parameters(model: nn.Module) -> int:
     return sum(parameter.numel() for parameter in model.parameters())
 
 
-def _features(table: pd.DataFrame, device: torch.device) -> torch.Tensor:
-    """Return the predictors as numbers, always in the order of PREDICTORS."""
-    missing = [name for name in PREDICTORS if name not in table.columns]
+def _features(
+    table: pd.DataFrame, device: torch.device, names: list[str] = PREDICTORS
+) -> torch.Tensor:
+    """Return the named columns as numbers, always in the order of the names."""
+    missing = [name for name in names if name not in table.columns]
     if missing:
         raise ModelError(f"columns are missing: {missing}")
-    values = table[PREDICTORS].to_numpy(dtype="float64", copy=True)
+    values = table[names].to_numpy(dtype="float64", copy=True)
     return torch.from_numpy(values).to(device)
 
 
@@ -177,7 +183,7 @@ def predict_yes(model: YesNoNetwork, table: pd.DataFrame) -> np.ndarray:
     """Return the network's probability of YES for each row."""
     model.eval()
     with torch.no_grad():
-        logits = model(_features(table, model.mean.device))
+        logits = model(_features(table, model.mean.device, model.feature_names))
         # float64, because float32 would round a very confident answer to exactly 0 or 1.
         return torch.sigmoid(logits.double()).squeeze(1).cpu().numpy()
 
@@ -326,10 +332,12 @@ def evaluate(
 # --- Step 5: save, load and provenance --------------------------------------
 
 
-def _read_model(path: Path, hidden_layers: list[int]) -> YesNoNetwork:
+def _read_model(
+    path: Path, hidden_layers: list[int], features: list[str] = PREDICTORS
+) -> YesNoNetwork:
     """Read weights on the CPU. weights_only refuses files that contain other objects."""
     state = torch.load(path, map_location="cpu", weights_only=True)
-    model = YesNoNetwork(hidden_layers)
+    model = YesNoNetwork(hidden_layers, features)
     model.load_state_dict(state, strict=True)
     model.eval()
     return model
@@ -341,7 +349,11 @@ def _release(version: str | None) -> str | None:
 
 
 def load_model(run_dir: Path) -> YesNoNetwork:
-    """Load a selected network, if its files are unchanged and PyTorch is the same."""
+    """Load a selected network, if its files are unchanged and PyTorch is the same.
+
+    It may have learned from other features than PREDICTORS lists today. The scaler in
+    the weights has to confirm the names and order that the settings give.
+    """
     _, manifest = provenance.open_run(run_dir.parent, run_dir.name)
     recorded = manifest.get("provenance", {})
     if not {"model.pt", "model_config.json"} <= recorded.get("outputs", {}).keys():
@@ -350,9 +362,14 @@ def load_model(run_dir: Path) -> YesNoNetwork:
     if _release(saved) != _release(torch.__version__):
         raise ModelError(f"the model was saved with torch {saved}, not {torch.__version__}")
     config = json.loads((run_dir / "model_config.json").read_text(encoding="utf-8"))
-    if config["features"] != PREDICTORS:
-        raise ModelError(f"run {run_dir.name} was trained on other features, or in another order")
-    return _read_model(run_dir / "model.pt", config["hidden_layers"])
+    model = _read_model(run_dir / "model.pt", config["hidden_layers"], config["features"])
+    for name, values in (("training_mean", model.mean), ("training_scale", model.scale)):
+        if [config[name].get(feature) for feature in model.feature_names] != values.tolist():
+            raise ModelError(
+                f"run {run_dir.name} was trained on other features, or in another order, "
+                "than its settings say"
+            )
+    return model
 
 
 def _record_modules(recorded: dict[str, Any]) -> None:
