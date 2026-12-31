@@ -1,0 +1,349 @@
+
+"""Tests for the PredictX FastAPI endpoints."""
+
+from datetime import datetime
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.main as main
+from app.api.database import Base, get_db
+from app.api.prediction_service import (
+    MarketNotFoundError,
+    UnsupportedModelError,
+    PredictionResult,
+)
+from app.api.metrics_service import MetricsDataError
+from app.api.db_models import Market, MarketFeature
+
+
+@pytest.fixture
+def test_database():
+    """Create an isolated in-memory SQLite database."""
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    TestingSessionLocal = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+    )
+
+    Base.metadata.create_all(bind=engine)
+
+    db = TestingSessionLocal()
+
+    db.add_all([
+        Market(
+            market_id="market-1",
+            event_id="event-1",
+            question="Will the example event happen?",
+            slug="example-event",
+            description="A test market.",
+            category="Politics",
+            tags='["test"]',
+            end_date=datetime(2027, 1, 10),
+            partition="train",
+        ),
+        Market(
+            market_id="market-2",
+            event_id="event-2",
+            question="Will another example happen?",
+            slug="another-event",
+            description=None,
+            category="Other",
+            tags=None,
+            end_date=None,
+            partition="validation",
+        ),
+    ])
+
+    db.add(
+        MarketFeature(
+            market_id="market-1",
+            prediction_time=datetime(2027, 1, 1, 12, 0),
+            last_price=0.65,
+            price_change_24h=0.05,
+            rolling_mean_3=0.62,
+            rolling_mean_7=0.60,
+            rolling_std_3=0.02,
+            rolling_std_7=0.03,
+            price_points=10,
+        )
+    )
+
+    db.commit()
+    db.close()
+
+    yield TestingSessionLocal
+
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def client(test_database, monkeypatch):
+    """Create a test client with mocked models and isolated database."""
+
+    monkeypatch.setattr(
+        main,
+        "load_models",
+        lambda: {
+            "logistic_regression": object(),
+            "xgboost": object(),
+            "pytorch": object(),
+        },
+    )
+
+    def override_get_db():
+        db = test_database()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(main.app) as test_client:
+        yield test_client
+
+    main.app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def sample_prediction():
+    """Return a representative prediction result."""
+
+    return PredictionResult(
+        market_id="market-1",
+        question="Will the example event happen?",
+        model_name="logistic_regression",
+        model_version="test-run-001",
+        probability_yes=0.80,
+        predicted_yes=True,
+        threshold=0.50,
+        market_implied_probability=0.65,
+        prediction_time=datetime(2027, 1, 1, 12, 0),
+        imputed_features=[],
+        warning=None,
+    )
+
+
+def test_health_returns_loaded_models(client):
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "healthy",
+        "models_loaded": [
+            "logistic_regression",
+            "xgboost",
+            "pytorch",
+        ],
+    }
+
+
+def test_markets_returns_paginated_results(client):
+    response = client.get("/markets?limit=1&offset=0")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["total"] == 2
+    assert data["limit"] == 1
+    assert data["offset"] == 0
+    assert len(data["markets"]) == 1
+    assert data["markets"][0]["market_id"] == "market-1"
+
+
+def test_markets_returns_empty_page_when_offset_exceeds_total(client):
+    response = client.get("/markets?offset=10")
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 2
+    assert response.json()["markets"] == []
+
+
+@pytest.mark.parametrize("query", [
+    "?limit=0",
+    "?limit=101",
+    "?offset=-1",
+])
+def test_markets_rejects_invalid_pagination(client, query):
+    response = client.get(f"/markets{query}")
+
+    assert response.status_code == 422
+
+
+def test_prediction_returns_valid_response(
+    client,
+    monkeypatch,
+    sample_prediction,
+):
+    monkeypatch.setattr(
+        main,
+        "get_prediction",
+        lambda **kwargs: sample_prediction,
+    )
+
+    response = client.get(
+        "/predict/market-1?model=logistic_regression"
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["market_id"] == "market-1"
+    assert data["model_name"] == "logistic_regression"
+    assert data["probability_yes"] == 0.80
+    assert data["market_implied_probability"] == 0.65
+    assert data["predicted_yes"] is True
+    assert data["warning"] is None
+
+
+def test_prediction_supports_all_model_choices(
+    client,
+    monkeypatch,
+    sample_prediction,
+):
+    def fake_prediction(db, market_id, model_name, models):
+        return PredictionResult(
+            **{
+                **sample_prediction.__dict__,
+                "model_name": model_name,
+            }
+        )
+
+    monkeypatch.setattr(main, "get_prediction", fake_prediction)
+
+    for model_name in ("logistic_regression", "xgboost", "pytorch"):
+        response = client.get(
+            f"/predict/market-1?model={model_name}"
+        )
+
+        assert response.status_code == 200
+        assert response.json()["model_name"] == model_name
+
+
+def test_prediction_returns_404_for_missing_market(
+    client,
+    monkeypatch,
+):
+    def fake_prediction(**kwargs):
+        raise MarketNotFoundError("Market not found.")
+
+    monkeypatch.setattr(main, "get_prediction", fake_prediction)
+
+    response = client.get("/predict/unknown-market")
+
+    assert response.status_code == 404
+
+
+def test_prediction_returns_422_for_unsupported_model(
+    client,
+    monkeypatch,
+):
+    def fake_prediction(**kwargs):
+        raise UnsupportedModelError("Unsupported model.")
+
+    monkeypatch.setattr(main, "get_prediction", fake_prediction)
+
+    response = client.get("/predict/market-1?model=invalid")
+
+    assert response.status_code == 422
+
+
+def test_prediction_does_not_expose_outcome_labels(
+    client,
+    monkeypatch,
+    sample_prediction,
+):
+    monkeypatch.setattr(
+        main,
+        "get_prediction",
+        lambda **kwargs: sample_prediction,
+    )
+
+    response = client.get("/predict/market-1")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert "yes_won" not in data
+    assert "outcome_prices" not in data
+    assert "label" not in data
+
+
+def test_metrics_returns_validation_results(client, monkeypatch):
+    metrics = {
+        "evaluation_dataset": "test-dataset",
+        "validation_markets": 113,
+        "validation_events": 12,
+        "class_distribution": {"no": 102, "yes": 11},
+        "market_price_baseline": {
+            "accuracy": 0.96,
+            "brier_score": 0.03,
+            "log_loss": 0.09,
+            "roc_auc": 0.98,
+        },
+        "evaluation_caveats": ["Test caveat."],
+        "split_warning": "Research split.",
+        "models": [
+            {
+                "model_name": name,
+                "model_version": "test-run",
+                "dataset_run": "test-dataset",
+                "accuracy": 0.90,
+                "brier_score": 0.05,
+                "log_loss": 0.15,
+                "roc_auc": 0.95,
+            }
+            for name in (
+                "logistic_regression",
+                "xgboost",
+                "pytorch",
+            )
+        ],
+    }
+
+    from app.api.schemas import MetricsResponse
+
+    monkeypatch.setattr(
+        main,
+        "get_validation_metrics",
+        lambda: MetricsResponse(**metrics),
+    )
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert response.json()["validation_markets"] == 113
+    assert len(response.json()["models"]) == 3
+
+
+def test_metrics_returns_503_when_artifacts_are_unavailable(
+    client,
+    monkeypatch,
+):
+    def fake_metrics():
+        raise MetricsDataError("Validation artifacts unavailable.")
+
+    monkeypatch.setattr(
+        main,
+        "get_validation_metrics",
+        fake_metrics,
+    )
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 503
