@@ -3,7 +3,7 @@
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -49,3 +49,16 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def create_tables(bind: Engine = engine) -> None:
+    """Create the tables that do not exist yet.
+
+    Existing tables and their rows are left alone, and no market data is imported:
+    that remains the separate job of app.api.import_data.
+    """
+    # The tables are registered on Base when this module is imported. It imports Base
+    # from here, so it cannot be imported at the top of this file.
+    from app.api import db_models  # noqa: F401
+
+    Base.metadata.create_all(bind=bind)

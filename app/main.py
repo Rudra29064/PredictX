@@ -12,7 +12,7 @@ from fastapi import (
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.database import get_db
+from app.api.database import create_tables, get_db
 from app.api.db_models import Market
 from app.api.metrics_service import (
     MetricsDataError,
@@ -20,6 +20,7 @@ from app.api.metrics_service import (
 )
 from app.api.prediction_service import (
     FeatureRecordNotFoundError,
+    InsufficientFeaturesError,
     MarketNotFoundError,
     UnsupportedModelError,
     get_prediction,
@@ -36,8 +37,9 @@ from app.api.schemas import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load saved prediction models once when the API starts."""
+    """Create missing tables and load the saved models when the API starts."""
 
+    create_tables()
     app.state.models = load_models()
 
     yield
@@ -147,7 +149,7 @@ def predict_market(
             detail=str(exc),
         ) from exc
 
-    except UnsupportedModelError as exc:
+    except (UnsupportedModelError, InsufficientFeaturesError) as exc:
         raise HTTPException(
             status_code=422,
             detail=str(exc),

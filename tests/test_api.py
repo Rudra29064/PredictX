@@ -3,6 +3,7 @@
 
 from datetime import datetime
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -10,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.main as main
-from app.api.database import Base, get_db
+from app.api.database import Base, create_tables, get_db
 from app.api.prediction_service import (
     MarketNotFoundError,
     UnsupportedModelError,
@@ -18,6 +19,7 @@ from app.api.prediction_service import (
 )
 from app.api.metrics_service import MetricsDataError
 from app.api.db_models import Market, MarketFeature
+from app.models.inference import LOADERS, SavedModel
 
 
 @pytest.fixture
@@ -100,6 +102,13 @@ def client(test_database, monkeypatch):
             "xgboost": object(),
             "pytorch": object(),
         },
+    )
+
+    # Startup creates tables. It must do so here, and never in the real database.
+    monkeypatch.setattr(
+        main,
+        "create_tables",
+        lambda: create_tables(test_database.kw["bind"]),
     )
 
     def override_get_db():
@@ -347,3 +356,117 @@ def test_metrics_returns_503_when_artifacts_are_unavailable(
     response = client.get("/metrics")
 
     assert response.status_code == 503
+
+
+# --- Real prediction service, with made-up models ---------------------------
+
+
+class FixedModel:
+    """Answers every market with the same probability."""
+
+    def predict_proba(self, table):
+        return np.array([[0.2, 0.8]])
+
+
+@pytest.fixture
+def real_service(client, monkeypatch):
+    """Let the API use the real service and inference code."""
+
+    monkeypatch.setattr(main.app.state, "models", {
+        name: SavedModel(
+            name=name,
+            run_id="test-run-001",
+            dataset_run="test-dataset",
+            features=[
+                "last_price", "price_change_24h", "rolling_mean_3", "rolling_mean_7",
+                "rolling_std_3", "rolling_std_7", "price_points",
+                "rolling_mean_7_missing", "rolling_std_7_missing",
+            ],
+            imputation_values={"rolling_mean_7": 0.2, "rolling_std_7": 0.01},
+            threshold=0.5,
+            model=FixedModel(),
+        )
+        for name in LOADERS
+    })
+    return client
+
+
+def set_features(test_database, **values):
+    """Change the stored features of market-1."""
+
+    with test_database.begin() as db:
+        feature = db.get(MarketFeature, "market-1")
+        for name, value in values.items():
+            setattr(feature, name, value)
+
+
+@pytest.mark.parametrize("model", list(LOADERS))
+def test_market_without_needed_features_returns_422(real_service, test_database, model):
+    set_features(
+        test_database,
+        price_change_24h=None,
+        rolling_mean_3=None,
+        rolling_std_3=None,
+        rolling_mean_7=None,
+        rolling_std_7=None,
+        price_points=1,
+    )
+
+    response = real_service.get(f"/predict/market-1?model={model}")
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": (
+            "No prediction is possible for market 'market-1': "
+            "['price_change_24h', 'rolling_mean_3', 'rolling_std_3'] have no value, "
+            f"and {model} run test-run-001 has no replacement for them."
+        )
+    }
+
+
+def test_complete_market_still_gets_a_prediction(real_service):
+    response = real_service.get("/predict/market-1?model=xgboost")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "market_id": "market-1",
+        "question": "Will the example event happen?",
+        "model_name": "xgboost",
+        "model_version": "test-run-001",
+        "probability_yes": 0.8,
+        "predicted_yes": True,
+        "threshold": 0.5,
+        "market_implied_probability": 0.65,
+        "prediction_time": "2027-01-01T12:00:00",
+        "imputed_features": [],
+        "warning": None,
+    }
+
+
+def test_supported_imputation_still_gives_a_prediction_and_warning(
+    real_service,
+    test_database,
+):
+    set_features(test_database, rolling_mean_7=None, rolling_std_7=None, price_points=4)
+
+    response = real_service.get("/predict/market-1?model=xgboost")
+
+    assert response.status_code == 200
+    assert response.json()["imputed_features"] == ["rolling_mean_7", "rolling_std_7"]
+    assert "training medians" in response.json()["warning"]
+
+
+def test_unexpected_errors_are_not_reported_as_422(client, monkeypatch):
+    def broken_prediction(**kwargs):
+        raise ValueError("a fault in the code or the data")
+
+    monkeypatch.setattr(main, "get_prediction", broken_prediction)
+
+    with pytest.raises(ValueError, match="a fault"):
+        client.get("/predict/market-1")
+
+
+def test_routes_are_unchanged():
+    assert set(main.app.openapi()["paths"]) == {
+        "/health", "/markets", "/predict/{market_id}", "/metrics",
+    }

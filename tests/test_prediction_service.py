@@ -12,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 from app.api.database import Base
 from app.api.db_models import Market, MarketFeature
 from app.api import prediction_service as service
+from app.models.inference import MissingFeatureError
 
 
 # --- Test database ----------------------------------------------------------
@@ -236,6 +237,28 @@ def test_imputed_features_produce_warning(db, monkeypatch):
     ]
     assert result.warning is not None
     assert "training medians" in result.warning
+
+
+def test_missing_features_raise_a_service_error(db, monkeypatch):
+    add_market(db)
+
+    def fake_predict(model, raw_features):
+        raise MissingFeatureError("['rolling_mean_3'] have no value")
+
+    monkeypatch.setattr(service, "predict", fake_predict)
+
+    with pytest.raises(
+        service.InsufficientFeaturesError,
+        match="market 'market-1'.*rolling_mean_3",
+    ) as caught:
+        service.get_prediction(
+            db,
+            "market-1",
+            "xgboost",
+            {"xgboost": make_saved_model()},
+        )
+
+    assert isinstance(caught.value.__cause__, MissingFeatureError)
 
 
 # --- Model loading ----------------------------------------------------------

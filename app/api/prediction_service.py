@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.db_models import Market, MarketFeature
 from app.models.inference import (
     LOADERS,
+    MissingFeatureError,
     SavedModel,
     load_saved_model,
     predict,
@@ -41,6 +42,10 @@ class FeatureRecordNotFoundError(PredictionServiceError):
 
 class UnsupportedModelError(PredictionServiceError):
     """The requested model is not supported or loaded."""
+
+
+class InsufficientFeaturesError(PredictionServiceError):
+    """The market lacks values that the model needs and cannot replace."""
 
 
 @dataclass(frozen=True)
@@ -117,7 +122,12 @@ def get_prediction(
         for name in RAW_FEATURES
     }
 
-    prediction = predict(saved_model, raw_features)
+    try:
+        prediction = predict(saved_model, raw_features)
+    except MissingFeatureError as exc:
+        raise InsufficientFeaturesError(
+            f"No prediction is possible for market '{market_id}': {exc}."
+        ) from exc
 
     warning = None
 
