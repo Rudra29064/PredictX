@@ -15,6 +15,15 @@ from sqlalchemy.orm import Session
 
 from app.api.database import create_tables, get_db
 from app.api.db_models import Market
+from app.api.diagnostics_service import (
+    DiagnosticsDataError,
+    get_diagnostics,
+)
+from app.api.market_service import (
+    PricesNotImportedError,
+    get_market_detail,
+    get_market_prices,
+)
 from app.api.metrics_service import (
     MetricsDataError,
     get_validation_metrics,
@@ -28,8 +37,11 @@ from app.api.prediction_service import (
     load_models,
 )
 from app.api.schemas import (
+    DiagnosticsResponse,
     HealthResponse,
+    MarketDetailResponse,
     MarketListResponse,
+    MarketPricesResponse,
     MarketResponse,
     MetricsResponse,
     PredictionResponse,
@@ -131,6 +143,54 @@ def list_markets(
 
 
 @app.get(
+    "/markets/{market_id}",
+    response_model=MarketDetailResponse,
+    tags=["Markets"],
+)
+def market_detail(
+    market_id: str,
+    db: Session = Depends(get_db),
+) -> MarketDetailResponse:
+    """Return one market, its raw features and how the saved models used it."""
+
+    try:
+        return get_market_detail(db, market_id)
+
+    except MarketNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get(
+    "/markets/{market_id}/prices",
+    response_model=MarketPricesResponse,
+    tags=["Markets"],
+)
+def market_prices(
+    market_id: str,
+    db: Session = Depends(get_db),
+) -> MarketPricesResponse:
+    """Return the YES prices that were known at prediction time, from old to new."""
+
+    try:
+        return get_market_prices(db, market_id)
+
+    except MarketNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=str(exc),
+        ) from exc
+
+    except PricesNotImportedError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get(
     "/predict/{market_id}",
     response_model=PredictionResponse,
     tags=["Predictions"],
@@ -198,6 +258,24 @@ def model_metrics() -> MetricsResponse:
         return get_validation_metrics()
 
     except MetricsDataError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get(
+    "/diagnostics",
+    response_model=DiagnosticsResponse,
+    tags=["Evaluation"],
+)
+def model_diagnostics() -> DiagnosticsResponse:
+    """Return saved validation diagnostics, and what they cannot show."""
+
+    try:
+        return get_diagnostics()
+
+    except DiagnosticsDataError as exc:
         raise HTTPException(
             status_code=503,
             detail=str(exc),

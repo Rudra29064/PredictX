@@ -4,9 +4,8 @@ A working log of decisions, open questions and progress.
 
 ## Open questions
 
-- [ ] What does PredictX predict, and for whom?
-- [ ] Which dataset will it use, and does its license allow this use?
-- [ ] Is it regression, classification or forecasting? Which metric defines success?
+- [ ] Does the license of the Polymarket data allow this use?
+- [ ] Should the prediction horizon stay at seven days before the scheduled market end? That is the current implementation.
 - [ ] Stay on Python 3.15 or rebuild `.venv` with 3.11?
 - [ ] Move the project out of OneDrive? Syncing `.venv` is slow and can lock files.
 - [ ] How can historical label-availability timestamps be obtained reliably for realistic backtesting?
@@ -43,6 +42,13 @@ A working log of decisions, open questions and progress.
 | 2026-12-27 | Expand the historical dataset to May 24–June 8, 2025 | The earlier complete collection covered only June 1–8; the additional week increased coverage to 498 usable markets across 69 events |
 | 2026-12-27 | Impute all five potentially missing price-history features using training-only medians and add missing indicators | Missing history affects `price_change_24h`, rolling means and rolling standard deviations; indicators preserve information about unavailable history |
 | 2026-12-27 | Treat the new chronological split as preliminary, not a live backtest | Reliable historical label-availability timestamps are unavailable; `closedTime` and related fields do not establish when labels first became available |
+| 2026-12-31 | Store how the saved models used each market (`model_role`) apart from `partition` | `partition` belongs to the newer dataset, and labels 262 markets `train` that no saved model learned from |
+| 2026-12-31 | Read diagnostics only from fixed, fingerprinted files | One of the folders also holds test results, and a changed file must not be shown as a result |
+| 2026-12-31 | Purpose: a quantitative prediction research application that evaluates saved models against market-implied probabilities, and exposes historical predictions, prices and diagnostics through an API and a planned dashboard | Records what the implementation already established |
+| 2026-12-31 | Target: the probability that a Polymarket market resolves YES, as binary classification | Labels are verified YES or NO results, and all three saved models estimate this probability |
+| 2026-12-31 | Data source: historical Polymarket market metadata (Gamma API) and price history (Data API) | The whole data pipeline is built on it. Its license still has to be checked |
+| 2026-12-31 | Evaluate with accuracy, Brier score, log loss and ROC-AUC, against the market-implied probability | Accuracy alone is weak evidence, because most markets resolve NO. The market price is the baseline to beat |
+| 2026-12-31 | Keep the horizon of seven days before the scheduled market end for now | All current features and saved models use it. It remains an open question |
 
 ## Progress
 
@@ -571,6 +577,88 @@ Events remain grouped within one partition, and the split is chronological witho
 - The dataset run records input/output fingerprints, code fingerprints, split counts and training-only imputation values.
 - No models were trained or evaluated on the new dataset. The test partition remains unused for Day 12 model development.
 
+### 2026-12-31: Step 2A, prices and model roles in SQLite
+
+`app/api/import_prices.py` adds two tables to the 463 markets that `app/api/import_data.py`
+had imported. The import was run once, and a second one is refused.
+
+| Table | Rows | Content |
+|---|---:|---|
+| `markets` | 463 | Training and validation markets of the Day 12 dataset (358 + 105) |
+| `market_prices` | 22,530 | Prices that were available at each market's prediction time |
+| `market_model_roles` | 463 | How the three saved models used each market |
+
+- Test markets are not in the database. The import never opens the test partition, labels or
+  test results.
+- Everything is saved in one transaction, and only if the counts match, no price is later than
+  its prediction time, and each market's latest price equals its `last_price`.
+
+**Roles.** The saved models come from the older dataset, `20261225T212308_097985Z`. No model
+has learned from all 463 markets.
+
+| Role | Markets | Prediction dates (UTC) | Meaning |
+|---|---:|---|---|
+| `training` | 96 | 25-26 May 2025 | The saved models learned from them |
+| `validation` | 105 | 27 May 2025 | Used to evaluate the models, and to select XGBoost and PyTorch |
+| `unused` | 262 | 17-23 May 2025 | Not used by the saved models |
+
+- **Unused markets are not a forward test.** They come before the training markets, so results on
+  them would not show how the models work on later markets.
+- **A role is not a partition.** `markets.partition` describes the Day 12 dataset, where all 262
+  unused markets are labelled `train`.
+
+### 2026-12-31: Step 2B, market and diagnostics endpoints
+
+| Endpoint | Service | Source |
+|---|---|---|
+| `GET /markets/{market_id}` | `app/api/market_service.py` | SQLite |
+| `GET /markets/{market_id}/prices` | `app/api/market_service.py` | SQLite |
+| `GET /diagnostics` | `app/api/diagnostics_service.py` | Saved files in `artifacts/`; no database |
+
+Routes in `app/main.py` only call a service and turn its errors into HTTP statuses. The four
+earlier endpoints did not change. The README describes all seven.
+
+**Which markets the diagnostics cover.** They describe the older dataset: 96 training markets,
+and 113 validation markets from 12 events (11 YES, 102 NO). **These 113 are not the same set as
+the 105 validation markets in SQLite.** The 105 are part of the 113; the other 8 are not in
+SQLite, which holds only the training and validation markets of the Day 12 dataset. So the
+results in `/metrics` and `/diagnostics` cannot be recalculated from the database.
+
+**Fixed files.** Run IDs and file names are written in the code. Folders are never listed,
+because the logistic regression folder also holds test results.
+
+| Run | Files read, besides `manifest.json` |
+|---|---|
+| `evaluation/20261227T154525_974875Z` | `validation_diagnostics.json` |
+| `baseline/20261225T215024_780040Z` | `model_config.json` (coefficients and number of training rows) |
+| `pytorch/20261227T165023_648449Z` | `model_config.json`, `training_history.json` |
+
+**Checks.** Each run must be complete, and have the expected run ID, dataset and partition
+settings. Each file must match the fingerprint in its manifest, and the evaluation file must say
+`validation`. If any check fails, the client gets a 503 with a general message, and the reason
+goes to the server log.
+
+**Tests.** Full suite: 1,128 passed, 1 skipped (it needs a CUDA GPU).
+
+**What the dashboard must take into account**
+
+- Show `model_role` next to each prediction. For `training` markets, a good prediction is not
+  evidence of quality.
+- Do not present the 113 evaluated markets and the 105 in SQLite as one set.
+- PyTorch has no confusion matrix, precision, recall, F1, calibration or feature importance.
+  These were never calculated, and are listed under `unavailable`.
+- ROC curves cannot be drawn, because validation predictions of single markets were not saved.
+- Calibration bins are small, so show their counts. Coefficients and XGBoost's gain cannot be
+  compared with each other.
+- `/predict` returns 422 for 24 markets with one or two prices. For 41 others it fills in missing
+  values and returns a `warning`. All 24, and 40 of the 41, are `unused`.
+- `/markets` and `/predict` return UTC times without `Z`; the two new market endpoints include it.
+- `/markets` has no search or filter, and returns at most 100 markets per request.
+- Names, descriptions and tags were collected after the markets ended, so they may differ from
+  what was visible at prediction time.
+- The data is historical, and there are no live prices. A newly trained model needs its run IDs
+  changed in the code.
+
 ### Known risks
 
 - We only see today's `end_date`; a historical edit could shift the assumed prediction time.
@@ -587,6 +675,7 @@ Events remain grouped within one partition, and the split is chronological witho
 
 ## Next steps
 
-1. Confirm the 7-day horizon, and choose the period to collect. One week is too small.
-2. Answer the open questions above.
+1. Build the Streamlit dashboard on top of the API.
+2. Settle the questions that are still open above: data license, prediction horizon, Python
+   version, project location and label-availability timestamps.
 3. Pin dependency versions in `requirements.txt` once the Python version is settled.

@@ -2,11 +2,25 @@
 
 ## Project
 
-PredictX is a machine learning prediction application, built as a 17-day,
-resume-ready MVP. The prediction target and dataset are **not decided yet**.
-Do not assume them; ask.
+PredictX is a quantitative prediction research application, built as a 17-day,
+resume-ready MVP. It evaluates saved models against market-implied probabilities,
+and exposes historical predictions, prices and diagnostics through an API and a
+planned dashboard.
 
-**Current phase: 1 (setup).** No ML, API or dashboard code exists yet.
+- **Prediction target:** the probability that a Polymarket market resolves YES.
+- **Problem type:** binary classification.
+- **Data source:** historical Polymarket market metadata and price history, from
+  the Gamma API and the Data API.
+- **Prediction horizon:** seven days before the scheduled market end. This is the
+  current implementation, and may be reconsidered.
+- **Evaluation:** accuracy, Brier score, log loss and ROC-AUC, compared with the
+  market-implied probability baseline.
+
+Some questions are still open; `PROJECT_NOTES.md` lists them. Do not assume an
+answer to anything that is undecided; ask.
+
+**Current state:** the data pipeline, three models and the API exist. The
+dashboard does not exist yet. See `PROJECT_NOTES.md`.
 
 ## Working with the developer
 

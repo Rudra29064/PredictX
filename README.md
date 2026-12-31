@@ -9,7 +9,9 @@ dashboard.
 > earlier, smaller dataset. None beat the market-price baseline on validation.
 > Day 12 expanded the dataset and improved chronological splitting and
 > missing-value handling. The new dataset has not been used for model
-> evaluation. The API and dashboard are planned, not yet implemented.
+> evaluation. A local FastAPI service returns historical markets, prices,
+> predictions and validation results. The dashboard is planned, not yet
+> implemented.
 
 ## Architecture
 
@@ -29,7 +31,7 @@ raw/markets      market_tables    prices + labels           features
                                          v                     v                     v
                                Logistic Regression         XGBoost               PyTorch
 
-                                                   planned: API -> dashboard
+Saved models, their validation results and SQLite -> API -> dashboard (planned)
 ```
 
 1. **Collect markets:** save every API response unchanged.
@@ -48,8 +50,10 @@ raw/markets      market_tables    prices + labels           features
    importance of the saved models, without training or tuning anything.
 9. **PyTorch (Day 10):** train two small neural networks on the CPU, and select one on
    validation. The test set was not used.
+10. **API:** serve historical markets and prices from SQLite, predictions of the saved models,
+    and their validation results. Predictions are calculated on request and not stored.
 
-Planned next: a FastAPI service that stores predictions in SQLite, and a Streamlit dashboard.
+Planned next: a Streamlit dashboard.
 
 ## Tech stack
 
@@ -58,7 +62,7 @@ Planned next: a FastAPI service that stores predictions in SQLite, and a Streaml
 | Data | Pandas, NumPy |
 | Machine learning | Scikit-learn, XGBoost, PyTorch |
 | Backend | FastAPI, SQLite, SQLAlchemy |
-| Dashboard | Streamlit, Plotly |
+| Dashboard (planned) | Streamlit, Plotly |
 | Testing | Pytest |
 | GPU benchmarking | Kaggle |
 
@@ -121,6 +125,95 @@ Every run writes to a new folder and never overwrites an earlier one. Its
 `manifest.json` records the code version, settings, and fingerprints of its inputs
 and outputs.
 
+## Running the API
+
+Run these commands from the project folder. The API needs two things that are not in Git:
+the three saved models in `artifacts/`, without which it does not start, and the database
+`data/processed/predictx.db`.
+
+```powershell
+# Start the API. It creates missing database tables, but imports no data
+.\.venv\Scripts\python.exe -m uvicorn app.main:app
+```
+
+It runs at `http://127.0.0.1:8000`, with interactive documentation at `/docs`. Press Ctrl+C
+to stop it.
+
+To fill an empty database, start the API once so that the tables exist, stop it, and run both
+imports in this order. They read fixed local runs in `data/processed/`, and refuse to import
+into tables that already hold records.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.api.import_data
+.\.venv\Scripts\python.exe -m app.api.import_prices
+```
+
+### Endpoints
+
+| Method and path | Purpose | Important response fields |
+|---|---|---|
+| `GET /health` | Shows whether the API can be used | `status` (`healthy`, `degraded` or `unavailable`), `models_loaded`, `markets_available` |
+| `GET /markets` | Lists markets in pages: `limit` (1-100, default 20) and `offset` | `total`, `markets[]` with `market_id`, `question`, `end_date`, `partition` |
+| `GET /markets/{market_id}` | Details of one market | `question`, `description`, `tags`, `model_role`, `model_role_note`, `features` |
+| `GET /markets/{market_id}/prices` | YES prices known at prediction time, from old to new | `prediction_time`, `count`, `points[]` with `observed_at`, `available_at`, `price` |
+| `GET /predict/{market_id}` | Prediction of one saved model: `model` is `logistic_regression` (default), `xgboost` or `pytorch` | `probability_yes`, `predicted_yes`, `market_implied_probability`, `imputed_features`, `warning` |
+| `GET /metrics` | Validation scores of the models and the market price | `models[]` and `market_price_baseline` with `accuracy`, `brier_score`, `log_loss`, `roc_auc`; `evaluation_caveats` |
+| `GET /diagnostics` | Saved validation details behind those scores | `approaches[]` with `confusion_matrix`, `calibration`, `unavailable`; `logistic_coefficients`, `xgboost_importance`, `pytorch_training`, `caveats` |
+
+- `model_role` says how the saved models used a market: `training`, `validation` or `unused`.
+  It differs from `partition`, which is the market's place in the newer dataset.
+- In `/diagnostics`, `unavailable` lists what was never calculated. A `null` precision that is
+  not listed there means that the model never answered YES.
+- All times are UTC. Those in `/markets/{market_id}` and `/markets/{market_id}/prices` end in
+  `Z`; those in `/markets` and `/predict` have no time zone mark.
+- No endpoint returns the actual outcome of a market.
+
+### Example requests
+
+```powershell
+$api = "http://127.0.0.1:8000"
+
+# Market details
+Invoke-RestMethod "$api/markets/534189"
+
+# Historical prices
+(Invoke-RestMethod "$api/markets/534189/prices").points
+
+# Prediction of one model
+Invoke-RestMethod "$api/predict/534189?model=xgboost"
+
+# Validation scores
+(Invoke-RestMethod "$api/metrics").models
+
+# Validation diagnostics, as JSON
+Invoke-RestMethod "$api/diagnostics" | ConvertTo-Json -Depth 10
+```
+
+### Errors
+
+| Status | When |
+|---|---|
+| 404 | The market does not exist, or `/predict` finds no feature record for it |
+| 422 | `limit` or `offset` is out of range, the model name is unknown, or the market has too few prices for a prediction |
+| 503 | No prices have been imported at all, or the saved metrics or diagnostics are missing or invalid |
+
+Two cases are not errors: `/health` always answers 200, so read its `status`, and a market
+without prices gives 200 with `count: 0`.
+
+### What the API data can and cannot show
+
+- **It is historical.** The database holds 463 resolved markets with scheduled end dates from
+  May 24 to June 3, 2025. There are no live prices, and predictions are for a fixed moment in
+  the past, 7 days before each end date.
+- **The models did not learn from all 463 markets.** They learned from 96 markets of the earlier
+  dataset. Of the markets in the database, 96 are `training`, 105 `validation` and 262 `unused`.
+- **Unused markets are not a forward test.** Their prediction times are earlier than those of the
+  training markets.
+- **Scores cover 113 validation markets, of which 105 are in the database.** They are validation
+  results, not final test results, and no model beats the market price.
+- **24 markets cannot be predicted** (422), because they have only one or two prices. For 41
+  others, missing values are replaced with training medians, and `warning` says so.
+
 ## Historical model results (earlier 236-market dataset)
 
 The models are compared with the market's own forecast (probability of YES = last price).
@@ -177,7 +270,7 @@ See [PROJECT_NOTES.md](PROJECT_NOTES.md) for the decisions and evidence.
 ```text
 app/
   api/          FastAPI service
-  dashboard/    Streamlit interface
+  dashboard/    Streamlit interface (planned)
   data/         Data loading and cleaning
   features/     Feature engineering
   models/       Training and prediction

@@ -11,15 +11,19 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.main as main
+from app.api import diagnostics_service
 from app.api.database import Base, create_tables, get_db
+from app.api.market_service import ROLE_NOTES
 from app.api.prediction_service import (
     MarketNotFoundError,
     UnsupportedModelError,
     PredictionResult,
 )
 from app.api.metrics_service import MetricsDataError
-from app.api.db_models import Market, MarketFeature
+from app.api.db_models import Market, MarketFeature, MarketModelRole, MarketPrice
+from app.data.collect_price_history import RESULT_COLUMNS
 from app.models.inference import LOADERS, SavedModel
+from tests.test_diagnostics_service import write_artifacts
 
 
 @pytest.fixture
@@ -505,7 +509,141 @@ def test_unexpected_errors_are_not_reported_as_422(client, monkeypatch):
         client.get("/predict/market-1")
 
 
-def test_routes_are_unchanged():
+def test_routes_are_the_agreed_ones():
     assert set(main.app.openapi()["paths"]) == {
         "/health", "/markets", "/predict/{market_id}", "/metrics",
+        "/markets/{market_id}", "/markets/{market_id}/prices", "/diagnostics",
     }
+
+
+def test_market_list_is_unchanged(client):
+    """Existing clients see the same fields, and times without a time zone."""
+
+    assert client.get("/markets?limit=1").json()["markets"] == [{
+        "market_id": "market-1",
+        "event_id": "event-1",
+        "question": "Will the example event happen?",
+        "slug": "example-event",
+        "category": "Politics",
+        "end_date": "2027-01-10T00:00:00",
+        "partition": "train",
+    }]
+
+
+# --- Market details and prices ----------------------------------------------
+
+
+def test_market_detail_returns_exactly_the_agreed_fields(client, test_database):
+    with test_database.begin() as db:
+        db.add(MarketModelRole(market_id="market-1", role="unused"))
+
+    response = client.get("/markets/market-1")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "market_id": "market-1",
+        "event_id": "event-1",
+        "question": "Will the example event happen?",
+        "slug": "example-event",
+        "description": "A test market.",
+        "tags": ["test"],
+        "end_date": "2027-01-10T00:00:00Z",
+        "model_role": "unused",
+        "model_role_note": ROLE_NOTES["unused"],
+        "features": {
+            "prediction_time": "2027-01-01T12:00:00Z",
+            "last_price": 0.65,
+            "price_change_24h": 0.05,
+            "rolling_mean_3": 0.62,
+            "rolling_mean_7": 0.60,
+            "rolling_std_3": 0.02,
+            "rolling_std_7": 0.03,
+            "price_points": 10,
+        },
+    }
+
+
+def test_market_prices_returns_exactly_the_agreed_fields(client, test_database):
+    with test_database.begin() as db:
+        db.add(MarketPrice(
+            market_id="market-1",
+            observed_at=datetime(2026, 12, 31, 12, 0),
+            available_at=datetime(2027, 1, 1, 0, 0),
+            price=0.65,
+        ))
+
+    response = client.get("/markets/market-1/prices")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "market_id": "market-1",
+        "prediction_time": "2027-01-01T12:00:00Z",
+        "count": 1,
+        "points": [{
+            "observed_at": "2026-12-31T12:00:00Z",
+            "available_at": "2027-01-01T00:00:00Z",
+            "price": 0.65,
+        }],
+    }
+
+    # The other market has neither prices nor features.
+    response = client.get("/markets/market-2/prices")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "market_id": "market-2",
+        "prediction_time": None,
+        "count": 0,
+        "points": [],
+    }
+
+
+def test_market_prices_returns_503_if_none_were_imported(client):
+    response = client.get("/markets/market-1/prices")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Historical prices have not been imported."}
+
+
+@pytest.mark.parametrize("path", ["/markets/unknown", "/markets/unknown/prices"])
+def test_unknown_market_returns_404(client, path):
+    response = client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Market 'unknown' was not found."}
+
+
+# --- Diagnostics ------------------------------------------------------------
+
+
+def test_diagnostics_are_returned(client, monkeypatch, tmp_path):
+    write_artifacts(tmp_path)
+    monkeypatch.setattr(diagnostics_service, "ARTIFACTS_DIR", tmp_path)
+
+    response = client.get("/diagnostics")
+
+    assert response.status_code == 200
+    assert response.json() == diagnostics_service.get_diagnostics().model_dump(mode="json")
+    assert response.json()["partition"] == "validation"
+
+
+def test_diagnostics_return_503_without_local_paths(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(diagnostics_service, "ARTIFACTS_DIR", tmp_path / "secret-folder")
+
+    response = client.get("/diagnostics")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": diagnostics_service.UNUSABLE}
+    assert not any(part in response.text for part in ("secret-folder", "json", "\\", "/"))
+
+
+def test_no_response_has_a_field_for_outcomes():
+    """Looks at the declared fields of every endpoint, so at everything it can return."""
+    fields = {
+        name
+        for schema in main.app.openapi()["components"]["schemas"].values()
+        for name in schema.get("properties", {})
+    }
+
+    assert {"question", "price", "calibration"} <= fields
+    assert not fields & (set(RESULT_COLUMNS) | {"outcome", "outcome_prices", "target", "label"})
