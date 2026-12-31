@@ -156,6 +156,45 @@ def test_health_returns_loaded_models(client):
             "xgboost",
             "pytorch",
         ],
+        "markets_available": 2,
+    }
+
+
+def test_health_is_degraded_without_markets(client, test_database):
+    with test_database.begin() as db:
+        db.query(MarketFeature).delete()
+        db.query(Market).delete()
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "degraded"
+    assert response.json()["markets_available"] == 0
+    assert len(response.json()["models_loaded"]) == 3
+
+
+def test_health_is_unavailable_if_the_database_cannot_be_queried(client, test_database):
+    Base.metadata.drop_all(bind=test_database.kw["bind"])
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "unavailable"
+    assert response.json()["markets_available"] is None
+
+
+@pytest.mark.parametrize("missing", ["logistic_regression", "xgboost", "pytorch"])
+def test_health_is_unavailable_if_a_model_is_missing(client, monkeypatch, missing):
+    models = {name: object() for name in LOADERS if name != missing}
+    monkeypatch.setattr(main.app.state, "models", models)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "unavailable",
+        "models_loaded": list(models),
+        "markets_available": 2,
     }
 
 

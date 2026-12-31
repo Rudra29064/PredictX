@@ -2,13 +2,15 @@
 """Pydantic response schemas for the PredictX API."""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class HealthResponse(BaseModel):
-    status: str
+    status: Literal["healthy", "degraded", "unavailable"]
     models_loaded: list[str]
+    markets_available: int | None  # None if the database cannot be queried.
 
 
 class MarketResponse(BaseModel):

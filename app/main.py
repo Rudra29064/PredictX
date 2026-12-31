@@ -10,6 +10,7 @@ from fastapi import (
     Request,
 )
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.database import create_tables, get_db
@@ -63,18 +64,33 @@ app = FastAPI(
     response_model=HealthResponse,
     tags=["System"],
 )
-def health_check() -> HealthResponse:
-    """Return API status and loaded model names."""
+def health_check(db: Session = Depends(get_db)) -> HealthResponse:
+    """Return API status, loaded model names and the number of markets.
+
+    The HTTP status is always 200, so that a client can read what is wrong.
+    """
 
     models = getattr(app.state, "models", {})
+    models_ready = all(
+        name in models for name in ("logistic_regression", "xgboost", "pytorch")
+    )
+
+    try:
+        markets = db.scalar(select(func.count()).select_from(Market))
+    except SQLAlchemyError:
+        markets = None
+
+    if not models_ready or markets is None:
+        status = "unavailable"
+    elif markets == 0:
+        status = "degraded"
+    else:
+        status = "healthy"
 
     return HealthResponse(
-        status=(
-            "healthy"
-            if all(name in models for name in ("logistic_regression", "xgboost", "pytorch"))
-            else "unavailable"
-        ),
+        status=status,
         models_loaded=list(models.keys()),
+        markets_available=markets,
     )
 
 

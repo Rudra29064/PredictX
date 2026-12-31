@@ -5,17 +5,20 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, create_engine, func, inspect, select
+from sqlalchemy import Engine, create_engine, func, insert, inspect, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.main as main
 from app.api import database
-from app.api.db_models import Market, MarketFeature
+from app.api.db_models import Market, MarketFeature, MarketModelRole, MarketPrice
 
-TABLES = {"markets", "market_features"}
+OLD_TABLES = {"markets", "market_features"}
+TABLES = OLD_TABLES | {"market_prices", "market_model_roles"}
 
 
 @pytest.fixture
@@ -57,6 +60,28 @@ def test_existing_database_is_not_changed_at_all(engine):
     assert file_hash(engine) == before
 
 
+def test_new_tables_are_added_next_to_existing_records(engine):
+    """The real database has records, but was made before the last two tables existed."""
+    for name in sorted(OLD_TABLES, reverse=True):
+        database.Base.metadata.tables[name].create(engine)
+    add_market(engine)
+
+    def read_all() -> list:
+        with engine.connect() as connection:
+            return [
+                connection.execute(database.Base.metadata.tables[name].select()).all()
+                for name in sorted(OLD_TABLES)
+            ]
+
+    before = read_all()
+    database.create_tables(engine)
+    assert set(inspect(engine).get_table_names()) == TABLES
+    assert read_all() == before
+    with Session(engine) as session:
+        for table in (MarketPrice, MarketModelRole):
+            assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
 def test_only_the_absent_table_is_added(engine):
     Market.__table__.create(engine)
     with Session(engine) as session, session.begin():
@@ -94,3 +119,63 @@ def test_tables_are_created_when_the_api_starts(engine, monkeypatch):
 def test_the_api_uses_the_configured_database_by_default():
     assert database.create_tables.__defaults__ == (database.engine,)
     assert Path(database.engine.url.database) == database.DATABASE_PATH
+
+# --- Rules of the database itself ---
+
+
+def save(engine: Engine, table: type, **values: Any) -> None:
+    """Insert directly, so that only the database can refuse."""
+    with engine.begin() as connection:
+        connection.execute(insert(table), [values])
+
+
+def count(engine: Engine, table: type) -> int:
+    with Session(engine) as session:
+        return session.scalar(select(func.count()).select_from(table))
+
+
+@pytest.fixture
+def filled(engine):
+    database.create_tables(engine)
+    add_market(engine)
+    return engine
+
+
+PRICE = {
+    "market_id": "1", "observed_at": datetime(2025, 5, 19), "price": 0.5,
+    "available_at": datetime(2025, 5, 19, 12),
+}
+
+
+@pytest.mark.parametrize("price", [-0.01, 1.01])
+def test_price_outside_0_to_1_is_rejected(filled, price):
+    with pytest.raises(IntegrityError, match="CHECK constraint failed: price_range"):
+        save(filled, MarketPrice, **PRICE | {"price": price})
+    assert count(filled, MarketPrice) == 0
+
+
+@pytest.mark.parametrize("price", [0.0, 1.0])
+def test_price_at_the_limits_is_accepted(filled, price):
+    save(filled, MarketPrice, **PRICE | {"price": price})
+    assert count(filled, MarketPrice) == 1
+
+
+@pytest.mark.parametrize("role", ["test", "Training", ""])
+def test_unknown_role_is_rejected(filled, role):
+    with pytest.raises(IntegrityError, match="CHECK constraint failed: known_role"):
+        save(filled, MarketModelRole, market_id="1", role=role)
+    assert count(filled, MarketModelRole) == 0
+
+
+@pytest.mark.parametrize("role", ["training", "validation", "unused"])
+def test_known_role_is_accepted(filled, role):
+    save(filled, MarketModelRole, market_id="1", role=role)
+    assert count(filled, MarketModelRole) == 1
+
+
+def test_second_price_for_the_same_market_and_moment_is_rejected(filled):
+    save(filled, MarketPrice, **PRICE)
+    with pytest.raises(IntegrityError, match="UNIQUE constraint failed: market_prices"):
+        save(filled, MarketPrice, **PRICE | {"price": 0.6})
+    save(filled, MarketPrice, **PRICE | {"observed_at": datetime(2025, 5, 18)})
+    assert count(filled, MarketPrice) == 2
